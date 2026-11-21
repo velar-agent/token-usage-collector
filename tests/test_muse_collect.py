@@ -1,4 +1,4 @@
-"""Muse exhausted / server_sent_no_usage collection rules."""
+"""Muse live-usage collection, logging, and exhausted fallback rules."""
 
 import json
 import os
@@ -12,12 +12,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 COLLECT = REPO / "bin" / "muse-collect.py"
-COLLECT_ALL = REPO / "bin" / "collect-all.sh"
 KST = timezone(timedelta(hours=9))
 
 RESET_UTC = "2026-11-23T00:00:00Z"  # 2026-11-23 09:00 KST
 BEFORE = "2026-11-21T07:20:00+09:00"
 AFTER = "2026-11-23T09:00:00+09:00"
+# Snapshot matching a live `muse usage --json` at 2026-11-22 08:33:01 KST.
+ASOF_MS = 1795303981149
+WINDOW_RESET_MS = 1795321091000
+WEEKLY_RESET_MS = 1795392000000
 NO_USAGE = {
     "allowance": None,
     "hint": "the server sent no usage data for this subscription; this can happen before your first use in a new window",
@@ -25,11 +28,28 @@ NO_USAGE = {
     "schemaVersion": 1,
 }
 USAGE_OK = {
+    "schemaVersion": 1,
     "allowance": {
         "tier": "Muse Code Everyday Usage",
-        "weekly": {"usedPercent": 12.9, "resetsAtMs": 1795392000000},
+        "weekly": {"usedPercent": 12.9, "resetsAtMs": WEEKLY_RESET_MS},
         "window": {"usedPercent": 0, "resetsAtMs": 1795100107000},
-    }
+        "asOfMs": 1795074000000,
+        "source": "mint",
+    },
+    "reason": None,
+    "hint": None,
+}
+USAGE_NEAR_LIMIT = {
+    "schemaVersion": 1,
+    "allowance": {
+        "tier": "Muse Code Everyday Usage",
+        "window": {"usedPercent": 0, "resetsAtMs": WINDOW_RESET_MS},
+        "weekly": {"usedPercent": 99, "resetsAtMs": WEEKLY_RESET_MS},
+        "asOfMs": ASOF_MS,
+        "source": "mint",
+    },
+    "reason": None,
+    "hint": None,
 }
 
 
@@ -83,6 +103,10 @@ def run_collect(raw: Path, now: str, usage: Path | None = None, env: dict | None
     return subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **(env or {})})
 
 
+def rows_from(proc: subprocess.CompletedProcess) -> list[dict]:
+    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+
 class MuseCollectTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -92,7 +116,7 @@ class MuseCollectTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_exhausted_skips_warmup_and_usage_and_records_100(self):
+    def test_reads_live_usage_even_when_previous_weekly_is_99(self):
         write_raw(self.raw, "2026-11-19_2350_muse.jsonl", [
             weekly_row(99),
             {**weekly_row(99), "limit_type": "window", "used_percent": 65,
@@ -100,36 +124,43 @@ class MuseCollectTests(unittest.TestCase):
         ])
         warmup_flag = Path(self.tmp.name) / "warmup-ran"
         warmup = write_executable(Path(self.tmp.name), "warmup.sh", f"#!/bin/bash\necho ran > '{warmup_flag}'\n")
-        usage = write_json(Path(self.tmp.name), "should-not-read.json", USAGE_OK)
+        usage = write_json(Path(self.tmp.name), "usage.json", USAGE_NEAR_LIMIT)
         env = {"MUSE_WARMUP_CMD": str(warmup)}
-        proc = run_collect(self.raw, BEFORE, usage=usage, env=env, skip_warmup=False)
+        proc = run_collect(self.raw, "2026-11-22T08:33:01+09:00", usage=usage, env=env, skip_warmup=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("OK muse exhausted until 2026-11-23 09:00 KST", proc.stderr)
-        self.assertFalse(warmup_flag.exists(), "warmup must be skipped while exhausted")
-        rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
-        self.assertEqual(row["service"], "muse")
-        self.assertEqual(row["used_percent"], 100)
-        self.assertEqual(row["limit_type"], "weekly")
-        self.assertEqual(row["reset_at"], RESET_UTC)
-        self.assertEqual(row["period_end"], RESET_UTC)
-        self.assertEqual(row["model"], "Muse Code Everyday Usage")
-        self.assertEqual(row["source"], "muse-exhausted")
-        self.assertEqual(row["status"], "exhausted")
-        self.assertEqual(row["collected_at"], "2026-11-21T07:20:00+09:00")
+        self.assertFalse(warmup_flag.exists(), "warmup must stay off when live usage works")
+        self.assertNotIn("exhausted", proc.stderr)
+        rows = rows_from(proc)
+        self.assertEqual([r["limit_type"] for r in rows], ["weekly", "window"])
+        self.assertEqual(rows[0]["used_percent"], 99)
+        self.assertEqual(rows[0]["reset_at"], RESET_UTC)
+        self.assertEqual(rows[0]["period_end"], RESET_UTC)
+        self.assertEqual(rows[0]["model"], "Muse Code Everyday Usage")
+        self.assertEqual(rows[0]["source"], "muse-usage-json")
+        self.assertEqual(rows[1]["used_percent"], 0)
+        self.assertEqual(rows[1]["reset_at"], "2026-11-22T04:18:11Z")
+        self.assertIn(
+            "OK muse allowance=" + json.dumps(USAGE_NEAR_LIMIT["allowance"], ensure_ascii=False, separators=(",", ":")),
+            proc.stderr,
+        )
+        self.assertIn(
+            "OK muse window=0% reset=2026-11-22 13:18 KST(4h 45m 후) "
+            "weekly=99% reset=2026-11-23 09:00 KST(1d 0h 후) source=muse-usage-json",
+            proc.stderr,
+        )
 
-    def test_previous_exhausted_record_still_counts_until_reset(self):
+    def test_live_usage_is_preferred_over_previous_exhausted_record(self):
         write_raw(self.raw, "2026-11-21_0710_muse.jsonl", [
             weekly_row(100, collected="2026-11-21T07:10:01+09:00", source="muse-exhausted", status="exhausted"),
         ])
-        proc = run_collect(self.raw, BEFORE)
+        usage = write_json(Path(self.tmp.name), "usage.json", USAGE_NEAR_LIMIT)
+        proc = run_collect(self.raw, "2026-11-22T08:33:01+09:00", usage=usage)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("OK muse exhausted until 2026-11-23 09:00 KST", proc.stderr)
-        row = json.loads(proc.stdout.splitlines()[0])
-        self.assertEqual(row["used_percent"], 100)
+        rows = rows_from(proc)
+        self.assertEqual([r["used_percent"] for r in rows], [99, 0])
+        self.assertNotIn("exhausted", proc.stderr)
 
-    def test_after_weekly_reset_resumes_normal_collection(self):
+    def test_after_weekly_reset_records_fresh_usage_without_warmup(self):
         write_raw(self.raw, "2026-11-19_2350_muse.jsonl", [weekly_row(99)])
         usage = write_json(Path(self.tmp.name), "usage.json", USAGE_OK)
         warmup_flag = Path(self.tmp.name) / "warmup-ran"
@@ -137,14 +168,18 @@ class MuseCollectTests(unittest.TestCase):
         env = {"MUSE_WARMUP_CMD": str(warmup)}
         proc = run_collect(self.raw, AFTER, usage=usage, env=env, skip_warmup=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(warmup_flag.exists(), "warmup must resume after reset")
+        self.assertFalse(warmup_flag.exists(), "warmup is not needed for muse usage --json")
         self.assertNotIn("exhausted", proc.stderr)
-        rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        rows = rows_from(proc)
         self.assertEqual([r["limit_type"] for r in rows], ["weekly", "window"])
         self.assertEqual(rows[0]["used_percent"], 12)
-        self.assertEqual(rows[0]["source"], "muse-usage.sh")
+        self.assertEqual(rows[0]["source"], "muse-usage-json")
         self.assertEqual(rows[0]["reset_at"], "2026-11-23T00:00:00Z")
         self.assertEqual(rows[1]["used_percent"], 0)
+        self.assertIn("OK muse allowance=", proc.stderr)
+        self.assertIn("window=0%", proc.stderr)
+        self.assertIn("weekly=12%", proc.stderr)
+        self.assertIn("source=muse-usage-json", proc.stderr)
 
     def test_unexpected_no_usage_is_a_failure_with_reason(self):
         write_raw(self.raw, "2026-11-19_1850_muse.jsonl", [weekly_row(50)])
@@ -162,7 +197,7 @@ class MuseCollectTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("server_sent_no_usage", proc.stderr)
 
-    def test_threshold_is_99_inclusive(self):
+    def test_no_usage_falls_back_to_exhausted_only_when_weekly_was_99(self):
         write_raw(self.raw, "2026-11-19_2350_muse.jsonl", [weekly_row(98)])
         usage = write_json(Path(self.tmp.name), "usage.json", NO_USAGE)
         proc = run_collect(self.raw, BEFORE, usage=usage)
@@ -173,10 +208,34 @@ class MuseCollectTests(unittest.TestCase):
         proc = run_collect(self.raw, BEFORE, usage=usage)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("OK muse exhausted until 2026-11-23 09:00 KST", proc.stderr)
+        self.assertIn("weekly=100%", proc.stderr)
+        self.assertIn("source=muse-exhausted", proc.stderr)
+        self.assertIn("reason=server_sent_no_usage", proc.stderr)
+        row = rows_from(proc)[0]
+        self.assertEqual(row["used_percent"], 100)
+        self.assertEqual(row["source"], "muse-exhausted")
+        self.assertEqual(row["status"], "exhausted")
+
+    def test_falls_back_to_muse_usage_script_when_json_cli_fails(self):
+        fail = write_executable(Path(self.tmp.name), "fail.sh", "#!/bin/bash\necho cli failed >&2\nexit 1\n")
+        usage = write_json(Path(self.tmp.name), "usage.json", USAGE_NEAR_LIMIT)
+        ok = write_executable(
+            Path(self.tmp.name), "ok.sh",
+            f"#!/bin/bash\ncat '{usage}'\n",
+        )
+        env = {"MUSE_USAGE_JSON_CMD": str(fail), "MUSE_USAGE_CMD": str(ok)}
+        proc = run_collect(self.raw, "2026-11-22T08:33:01+09:00", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = rows_from(proc)
+        self.assertEqual([r["source"] for r in rows], ["muse-usage.sh", "muse-usage.sh"])
+        self.assertEqual([r["used_percent"] for r in rows], [99, 0])
+        self.assertIn("source=muse-usage.sh", proc.stderr)
+        self.assertIn("OK muse allowance=", proc.stderr)
+        self.assertIn("window=0% reset=2026-11-22 13:18 KST(4h 45m 후)", proc.stderr)
 
 
 class CollectAllRunTests(unittest.TestCase):
-    """collect-all.sh run() should surface muse exhausted as OK and propagate FAIL."""
+    """collect-all.sh run() should surface muse stderr on OK and propagate FAIL."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -188,24 +247,13 @@ class CollectAllRunTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_only_muse(self, extra_env=None):
-        # Stub the other four collectors so collect-all.sh only really runs muse.
-        stubs = self.root / "stubs"
-        stubs.mkdir()
-        for name in ("timeout", "python3", "jq"):
-            # collect-all still calls python3 for muse-collect; keep a path to real python3.
-            pass
+    def _run_only_muse(self):
         env = {
             **os.environ,
             "TOKEN_USAGE_RAW": str(self.raw),
             "PATH": str(HERE) + ":" + os.environ.get("PATH", ""),
             "HOME": self.root.as_posix(),
         }
-        if extra_env:
-            env.update(extra_env)
-        # Wrap: run only the muse function by invoking a tiny copy? Easier to
-        # source run() is messy. Instead invoke muse-collect through the same
-        # run() snippet used in collect-all.sh.
         script = r'''
 set -u
 R="$TOKEN_USAGE_RAW"
@@ -227,24 +275,28 @@ run(){
     return 1
   fi
 }
-muse(){ python3 "$HERE/muse-collect.py" --raw-dir "$R" --now "2026-11-21T07:20:00+09:00" "$@"; }
+muse(){ python3 "$HERE/muse-collect.py" --raw-dir "$R" --now "2026-11-22T08:33:01+09:00" "$@"; }
 '''
         return script, env
 
-    def test_run_logs_exhausted_ok_and_exits_zero(self):
+    def test_run_logs_live_usage_ok_and_exits_zero(self):
+        usage = write_json(self.root, "usage.json", USAGE_NEAR_LIMIT)
         script, env = self._run_only_muse()
         proc = subprocess.run(
-            ["bash", "-c", script + "run muse muse; echo rc=$?"],
+            ["bash", "-c", script + f'run muse muse --usage-json "{usage}"; echo rc=$?'],
             capture_output=True, text=True, env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("OK muse exhausted until 2026-11-23 09:00 KST", proc.stdout)
+        self.assertIn("OK muse window=0% reset=2026-11-22 13:18 KST(4h 45m 후)", proc.stdout)
+        self.assertIn("weekly=99% reset=2026-11-23 09:00 KST(1d 0h 후) source=muse-usage-json", proc.stdout)
+        self.assertIn("OK muse allowance=", proc.stdout)
         self.assertRegex(proc.stdout, r"OK .*/\d{4}-\d{2}-\d{2}_\d{4}_muse\.jsonl")
         files = list(self.raw.glob("*_muse.jsonl"))
         new_files = [p for p in files if p.name != "2026-11-19_2350_muse.jsonl"]
         self.assertEqual(len(new_files), 1)
-        written = [json.loads(l) for l in new_files[0].read_text().splitlines()]
-        self.assertEqual(written[0]["used_percent"], 100)
+        written = [json.loads(l) for l in new_files[0].read_text().splitlines() if l.strip()]
+        self.assertEqual([r["limit_type"] for r in written], ["weekly", "window"])
+        self.assertEqual([r["used_percent"] for r in written], [99, 0])
         self.assertNotIn("rc=1", proc.stdout)
         self.assertIn("rc=0", proc.stdout)
 
