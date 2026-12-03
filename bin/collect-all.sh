@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Collect subscription usage for codex, claude, antigravity, muse, grok-bot, openai into /workspace/token-usage/raw/
+# Collect subscription usage for codex, claude, antigravity, muse, grok-bot, openai, claude-credits into /workspace/token-usage/raw/
 export PATH=$HOME/.local/bin:$PATH
 S=/workspace/agent-scripts
 R=${TOKEN_USAGE_RAW:-/workspace/token-usage/raw}
@@ -40,6 +40,7 @@ agy(){ timeout 90 $S/agy-print-usage.sh --output-format-json | jq -c --arg now "
 muse(){ python3 "$HERE/muse-collect.py"; }
 grokbot(){ local T; T=$($S/grok-bot-cursor-token-from-linux.sh) || return 1; GROK_BOT_ACCESS_TOKEN="$T" timeout 60 $S/grok-bot-cursor-usage.sh | jq -c --arg now "$now" "{collected_at:\$now,service:\"grok-bot\",model:(.grokPlanLabel // .includedUsageSuperGrokPlan),period_start:.currentPeriodStart,period_end:.nextResetTimestampUtc,$N,used_percent:(.usagePercent|floor),limit_type:\"weekly\",reset_at:.nextResetTimestampUtc,source:\"grok-bot-cursor-usage.sh\"}"; }
 openai(){ NOW="$now" AGENT_SCRIPTS_DIR="$S" "$HERE/openai-credits-collect.sh"; }
+claude_credits(){ NOW="$now" AGENT_SCRIPTS_DIR="$S" "$HERE/claude-credits-collect.sh"; }
 rc=0
 run codex codex; crc=$?; [ $crc -ne 0 ] && rc=$crc
 run claude claude; crc=$?; [ $crc -ne 0 ] && rc=$crc
@@ -47,4 +48,5 @@ run antigravity agy; crc=$?; [ $crc -ne 0 ] && rc=$crc
 run muse muse; crc=$?; [ $crc -ne 0 ] && rc=$crc
 run grok-bot grokbot; crc=$?; [ $crc -ne 0 ] && rc=$crc
 run openai openai; crc=$?; [ $crc -ne 0 ] && rc=$crc
+run claude-credits claude_credits; crc=$?; [ $crc -ne 0 ] && rc=$crc
 exit $rc
