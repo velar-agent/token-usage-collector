@@ -1,12 +1,16 @@
 # token-usage-collector (5분 간격 수집)
 
-codex, claude, antigravity, muse, grok-bot 의 구독 한도 사용량을 모아서, 서비스마다 JSONL 파일 하나씩
+codex, claude, antigravity, muse, grok-bot 의 구독 한도 사용량과 openai(OpenAI Platform 크레딧) 사용률을 모아서, 서비스마다 JSONL 파일 하나씩
 `/workspace/token-usage/raw/<YYYY-MM-DD_HHMM>_<service>.jsonl` 에 써요.
 
 - `bin/collect-all.sh` — 수집 본체. [velar-agent/agent-scripts](https://github.com/velar-agent/agent-scripts) 의 스크립트를 써요(`/workspace/agent-scripts` 에 있어야 해요).
-  서비스마다 `OK <file>` 또는 `FAIL <service>: <error>` 를 출력해요. 하나라도 실패하면 `collect-all.sh`는 0이 아닌 코드로 끝나요.
+  서비스마다 `OK <file>` 또는 `FAIL <service>: <error>` 를 출력해요(설정이 안 된 서비스는 `SKIP <service>: <이유>` 를 남기고 건너뛰어요, 실패로 세지 않아요). 하나라도 실패하면 `collect-all.sh`는 0이 아닌 코드로 끝나요.
   - claude: 실패하면 CLI 토큰을 갱신(`claude -p hi`)하고 한 번 더 시도해요.
   - muse: `bin/muse-collect.py`가 사용량을 모아요. 주간 한도가 99% 이상이어도 건너뛰지 않고, 먼저 `muse usage --json`으로 실제 값을 읽고(TUI warmup은 기본으로 하지 않아요), 실패하면 `muse-usage.sh --json`을 다시 시도해요. 성공하면 raw에 weekly·window 두 줄을 남기고(`source`는 `muse-usage-json` 또는 `muse-usage.sh`), cron 로그에는 allowance 원본 JSON 한 줄과 `OK muse window=…% reset=… KST(… 후) weekly=…% reset=… KST(… 후) source=…` 요약을 남겨요. 실제 조회가 실패하고 직전 주간 기록이 99% 이상이며 리셋 전일 때만 `muse-exhausted` 폴백(주간 100%)을 쓰고, 그 밖의 no-usage는 이유·힌트와 함께 `FAIL`이에요.
+  - openai: `bin/openai-credits-collect.sh`가 agent-scripts 의 `openai-billing-credit-grants.sh --summary`(계산된 JSON)를 읽어 한 줄을 남겨요. 키는 `/workspace/agent-scripts/.env` 의 `OPENAI_SESSION_KEY`(필수)와 `OPENAI_ORG_ID`(선택)를 써요(내보낸 환경변수가 있으면 그게 우선이에요). `.env` 에 `OPENAI_SESSION_KEY` 대입은 한 줄만 둬요(여러 줄이면 마지막 줄이 쓰여서, 마지막이 빈 값이면 SKIP 이 아니라 FAIL 이 나요).
+    키가 없거나, 스크립트가 아직 없거나, 지급된 크레딧이 없으면 raw 파일 없이 `SKIP openai: …` 로그만 남기고 건너뛰어요. 실패가 아니라서 종료코드에 영향이 없고 `FAIL|rc=[1-9]` grep 에도 안 걸려요. 키가 있는데 조회가 실패하면(만료·HTTP 401/403·네트워크 오류) `FAIL openai: Error: …` 예요. 만료되면 새 세션 키로 갱신해야 해요(아래 운영 규칙).
+    기록은 `service=openai`, `limit_type=credit` 이고 대시보드에서는 metric `credit_used_pct` 로 보여요. `used_percent` 는 `--summary` 값(소수 둘째 자리) 그대로예요. 이 값은 OpenAI 대시보드 Credit grants 상단 요약과 같은 기준(지금까지 받은 크레딧 전체 대비 사용액, 만료·소진분 포함)이에요. 크레딧 만료는 사용량이 0으로 돌아가는 초기화가 아니라서 `reset_at` 은 없어요(거짓 리셋 방지). 가장 이른 만료일(Available 건 기준)은 raw 의 `next_expires` 에만 있어요.
+    - 운영 규칙: 세션 키(`OPENAI_SESSION_KEY`)는 대시보드 세션 키라서 만료돼요. 만료되거나 HTTP 401이 나면(`FAIL openai` 로그) 담당 봇이 브라우저에서 직접 꺼내지 않고, 대표님께 새 키를 요청해 받아요. 받은 키는 box와 VM의 `/workspace/agent-scripts/.env`(권한 600)에 저장해요. `OPENAI_ORG_ID` 도 같은 `.env` 에 함께 둬요. 키 값은 문서, 로그, 채팅에 남기지 않아요.
 - `bin/log_raw.py` — raw 파일을 대시보드 기록으로 바꿔 POST 해요(`docs/FORMAT.md`, `docs/INGEST.md` 참고).
   Google VM 안에서 매 배치를 개발(dev, `https://usage-dashboard-dev.velar-agent.duckdns.org`)과 운영(prod, `https://usage-dashboard.velar-agent.duckdns.org`) 두 대시보드에 보내요. 데이터 전송은 https 전용이라 plain http는 거부해요. 기본 키 파일은 각각 `/workspace/token-usage/google-ingest-key.txt`와 `/workspace/token-usage/google-ingest-key-prod.txt`예요(`INGEST_URL`/`INGEST_KEY_FILE`, `INGEST_PROD_URL`/`INGEST_PROD_KEY_FILE` 환경 변수로 바꿀 수 있어요). 한쪽만 실패해도 다른 쪽은 끝까지 시도하고, 어느 쪽이든 실패하면 그 파일은 다음 실행에서 다시 보내요(서버 쪽 중복 제거로 안전해요). Cloudflare 대시보드는 운영을 종료했어요.
   `/workspace/token-usage/log_raw.py` 는 이 파일을 가리키는 심볼릭 링크예요.
@@ -17,7 +21,7 @@ codex, claude, antigravity, muse, grok-bot 의 구독 한도 사용량을 모아
 - `cron/crontab` — `supercronic` 이 Asia/Seoul 기준으로 5분마다 `cron/run.sh` 를 실행해요.
 - `cron/run.sh` — `collect-all.sh` 다음 `log_raw.py` 를 실행하고, `/workspace/token-usage-cron/logs/YYYY-MM-DD.log` 에 이어 써요(14일 지난 로그는 지워요).
   이전 실행이 아직 돌고 있으면 `SKIP` 을 남기고 건너뛰어요(`flock -n`). 실패하면 다음 5분 간격 실행을 기다려요.
-- cron 로그는 하루 288회분이 남고, 매번 모든 서비스의 수집에 성공하면 raw 파일은 하루 1,440개(서비스 5개 × 288회)가 쌓여요.
+- cron 로그는 하루 288회분이 남고, 매번 모든 서비스의 수집에 성공하면 raw 파일은 하루 1,728개(서비스 6개 × 288회)가 쌓여요. openai 키를 설정하지 않았으면 openai 는 건너뛰어서 서비스 5개, 1,440개예요.
 - `cron/start-cron.sh` — 이 crontab 으로 `supercronic` 이 안 떠 있으면 띄워요. 운영은 아래 VM 의 시스템 cron 으로 옮겨서, box 에서는 더 이상 자동으로 띄우지 않아요(box 가 잠들면 실행이 빠졌어요). 두 곳에서 동시에 돌리지 마세요. 그래서 `FORCE_START=1` 없이 실행하면 경고를 출력하고 띄우지 않은 채 종료해요(exit 1).
 
 ## 배포 (Google Cloud VM)
@@ -29,6 +33,7 @@ codex, claude, antigravity, muse, grok-bot 의 구독 한도 사용량을 모아
 - 경로는 box 와 같아요: `/workspace/{token-usage-collector,agent-scripts,token-usage,token-usage-cron}`. `/home/box` 는 `/home/collector` 를 가리키는 심볼릭 링크라 하드코딩된 경로도 그대로 동작해요.
 - CLI(claude, codex, agy, muse)는 `~/.local/bin` 에 box 와 같은 버전으로 복사했고, 로그인 정보(`~/.claude*`, `~/.codex`, `~/.gemini`, `~/.config/muse`)도 box 에서 복사했어요.
   grok-bot 은 `~/.config/Grok Bot/sand-secrets.json` 에 활성 계정 액세스 토큰만 넣어 두었어요(리프레시 토큰 없음). 만료되면 box 에서 다시 만들어 복사해야 해요.
+  openai 는 `/workspace/agent-scripts/.env` 의 키를 써요(chmod 600).
 - VM 의 시스템 cron 은 `*/5 * * * * collector /workspace/token-usage-collector/cron/run.sh` 로 5분마다 수집해요. 재부팅 후에도 동작하고, 로그는 `/workspace/token-usage-cron/logs/YYYY-MM-DD.log` 에 남아요.
 - 스케줄을 설치하거나 갱신할 때는 VM 에서 저장소의 `cron/token-usage-collector.cron.d` 를 `/etc/cron.d/token-usage-collector` 로 복사해요.
 

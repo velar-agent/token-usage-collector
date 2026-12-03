@@ -28,8 +28,8 @@ Recommended fields. All are optional; missing fields are tolerated and unknown f
 | 필드 / Field | 형 / Type | 설명 / Description |
 | --- | --- | --- |
 | `ts` | string (ISO 8601) | 기록 시각. 가능하면 `+09:00` 오프셋을 붙입니다. / Record timestamp. Prefer an offset of `+09:00`. 예: `2026-11-15T15:20:00+09:00` |
-| `service` | string | 서비스 이름. 예: `codex`, `grok`, `claude`, `gemini`, `muse` |
-| `metric` | string | 지표 이름. 예: `weekly_used_pct`, `session_used_pct`, `weekly_remaining_pct`, `tokens_in`, `tokens_out`, `cost` |
+| `service` | string | 서비스 이름. 예: `codex`, `grok`, `claude`, `gemini`, `muse`, `openai` |
+| `metric` | string | 지표 이름. 예: `weekly_used_pct`, `session_used_pct`, `weekly_remaining_pct`, `tokens_in`, `tokens_out`, `cost`, `credit_used_pct` |
 | `value` | number | 측정값 / Numeric value |
 | `unit` | string | 단위. 예: `%`, `tokens`, `USD` |
 | `reset_at` | string (ISO 8601, 선택) | 한도 초기화 시각. `+09:00` 권장. / Optional limit reset time. Prefer `+09:00`. |
