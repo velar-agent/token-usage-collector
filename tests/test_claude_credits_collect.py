@@ -83,14 +83,18 @@ EXPECTED_KEYS = [
     "total_used_percent", "total_used_usd", "total_granted_usd",
 ]
 
-SAMPLE_MODEL = "API credit (Max) 2026-11-06 $100"
+# 크레딧 기록의 service 는 open-bot 이에요(OpenAI 크레딧과 같은 서비스). 구독 사용량(_claude.jsonl)은 그대로 claude 예요.
+# note(= model) 앞에는 출처 제공자가 붙어요. 가운뎃점은 U+00B7 로 못 박아서 비슷하게 생긴 다른 점이면 실패해요.
+NOTE_PREFIX = "anthropic \u00b7 "
+# 접두사는 맨 앞, 겹침 접미사(" (exp …)", " #n")는 맨 뒤라 f"{SAMPLE_MODEL} (exp …)" 처럼 이어 붙여 써요.
+SAMPLE_MODEL = "anthropic · API credit (Max) 2026-11-06 $100"
 SAMPLE_RESET = "2026-12-09T09:00:00+09:00"
 SAMPLE_TOTALS = (39.95, 39.95, 100)  # (total_used_percent, total_used_usd, total_granted_usd)
-FALLBACK_MODEL = "Platform promotional credits"
+FALLBACK_MODEL = "anthropic · Platform promotional credits"
 
 # 실제 응답 한 건이면 줄도 한 줄이고, 합계는 그 크레딧 값과 같아요.
 SAMPLE_RECORD = {
-    "collected_at": NOW, "service": "claude", "model": SAMPLE_MODEL,
+    "collected_at": NOW, "service": "open-bot", "model": SAMPLE_MODEL,
     "period_start": None, "period_end": None,
     "input_tokens": None, "output_tokens": None, "total_tokens": None, "cost_usd": None,
     "used_percent": 39.95, "limit_type": "credit", "reset_at": SAMPLE_RESET,
@@ -106,8 +110,9 @@ def totals_fields(totals):
 
 
 def expected_record(model, used_percent, used_usd, granted_usd, reset_at, granted_at, totals):
-    """기대 레코드를 키 순서대로 만들어요. expires 는 reset_at 의 KST 날짜, totals 는 (사용률, 사용액, 지급액) 합계예요."""
-    return {"collected_at": NOW, "service": "claude", "model": model,
+    """기대 레코드를 키 순서대로 만들어요. model 은 접두사까지 넣은 값, expires 는 reset_at 의 KST 날짜,
+    totals 는 (사용률, 사용액, 지급액) 합계예요."""
+    return {"collected_at": NOW, "service": "open-bot", "model": model,
             "period_start": None, "period_end": None,
             "input_tokens": None, "output_tokens": None, "total_tokens": None, "cost_usd": None,
             "used_percent": used_percent, "limit_type": "credit", "reset_at": reset_at,
@@ -236,6 +241,11 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
         recs = [json.loads(line) for line in lines]
         for rec in recs:
             self.assertEqual(list(rec), EXPECTED_KEYS)
+            # 성공한 줄(합계 줄 포함)은 모두 서비스 open-bot 의 크레딧 줄이고, note(= model)가 출처 제공자로 시작해요.
+            self.assertEqual(rec["service"], "open-bot")
+            self.assertEqual(rec["limit_type"], "credit")
+            self.assertTrue(rec["model"].startswith(NOTE_PREFIX), rec["model"])
+            self.assertGreater(len(rec["model"]), len(NOTE_PREFIX), rec["model"])
         models = [rec["model"] for rec in recs]
         self.assertEqual(len(set(models)), len(models), models)
         return recs, lines
@@ -266,7 +276,10 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
         rec, line = self.run_ok()
         self.assertEqual(rec, SAMPLE_RECORD)
         # 숫자는 따옴표 없는 숫자예요. 정수 USD 는 100(100.0 아님), 나머지는 소수 둘째 자리까지예요.
-        for text in ('"model":"API credit (Max) 2026-11-06 $100",', '"used_percent":39.95,',
+        # jq 는 가운뎃점을 JSON 이스케이프 없이 UTF-8 문자 그대로 써요(대시보드 "원본" 링크에도 그대로 보여요).
+        # 아래 기대 문자열의 \u00b7 은 Python 이스케이프라 같은 문자예요.
+        for text in ('"service":"open-bot","model":"anthropic \u00b7 API credit (Max) 2026-11-06 $100",',
+                     '"used_percent":39.95,',
                      '"used_usd":39.95,"granted_usd":100,', '"reset_at":"2026-12-09T09:00:00+09:00",',
                      '"granted_at":"2026-11-06","expires":"2026-12-09",',
                      '"total_used_percent":39.95,"total_used_usd":39.95,"total_granted_usd":100}'):
@@ -289,10 +302,11 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
         ))
         totals = (37.1, 64.94, 175)  # 지급 17500, 잔액 11006, 사용 6494 → 37.108…% 를 37.1 로 버려요.
         expected = [
-            expected_record("Promo B 2026-11-20 $50", 0, 0, 50, "2026-12-06T05:00:00+09:00", "2026-11-20", totals),
+            expected_record("anthropic · Promo B 2026-11-20 $50", 0, 0, 50, "2026-12-06T05:00:00+09:00", "2026-11-20",
+                            totals),
             expected_record(SAMPLE_MODEL, 39.95, 39.95, 100, SAMPLE_RESET, "2026-11-06", totals),
             # 2500 중 2499 사용 → 99.96%(잔액이 남아서 100 이 아니에요)
-            expected_record("No expiry 2026-10-01 $25", 99.96, 24.99, 25, None, "2026-10-01", totals),
+            expected_record("anthropic · No expiry 2026-10-01 $25", 99.96, 24.99, 25, None, "2026-10-01", totals),
         ]
         for time_zone in (None, "UTC0", "EST5", "KST-9"):
             with self.subTest(TZ=time_zone):
@@ -365,7 +379,8 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
                 self.set_response(response(tranche(), tranche(expires_at=expires, **extra)))
                 recs, _ = self.run_records()
                 self.assertEqual(recs, [
-                    expected_record("API credit (Max) 2026-11-06 $10", 100, 10, 10, reset_at, "2026-11-06", totals),
+                    expected_record("anthropic · API credit (Max) 2026-11-06 $10", 100, 10, 10, reset_at, "2026-11-06",
+                                    totals),
                     expected_record(SAMPLE_MODEL, 39.95, 39.95, 100, SAMPLE_RESET, "2026-11-06", totals),
                 ])
 
@@ -390,7 +405,8 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
                 self.set_response(response(*tranches))
                 rec, line = self.run_ok()
                 self.assertEqual(rec, total_record(totals))
-                self.assertIn('"model":"Platform promotional credits",', line)
+                # 합계 한 줄에도 출처 제공자 접두사가 붙어요.
+                self.assertIn('"service":"open-bot","model":"anthropic \u00b7 Platform promotional credits",', line)
                 self.assertTrue(self.called())
 
     # (5) 지급된 크레딧이 없으면(promo_tranches 가 null·빈 목록) 건너뛰어요.
@@ -405,9 +421,9 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
                 self.assert_skip(proc, "No Claude Platform promotional credits issued (promo_tranches is null or empty)")
                 self.assertTrue(self.called())
 
-    # (6) 라벨(model)은 "<이름> <지급 날짜> $<지급액>" 이에요. 겹치면 (exp 만료일)/(no expiry) 를,
+    # (6) 라벨(model)은 "anthropic · <이름> <지급 날짜> $<지급액>" 이에요. 겹치면 (exp 만료일)/(no expiry) 를,
     #     그래도 겹치면 줄 순서(만료 이른 순, 같으면 지급 날짜·이름 순)대로 #1, #2 를 붙여요.
-    #     응답 순서를 바꿔도 줄 순서와 라벨은 같아요.
+    #     출처 제공자 "anthropic · " 는 접미사까지 붙인 라벨 맨 앞에 붙어요. 응답 순서를 바꿔도 줄 순서와 라벨은 같아요.
     def test_labels_are_distinct_and_stable(self):
         max_credit = {"granted_amount_minor_units": 10000, "remaining_amount_minor_units": 10000}
         promo = {"name": "Promo", "granted_amount_minor_units": 1250, "remaining_amount_minor_units": 1250}
@@ -426,10 +442,10 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
         expected = [
             # (model, reset_at, used_percent)
             (f"{SAMPLE_MODEL} (exp 2026-12-09)", "2026-12-09T09:00:00+09:00", 0),
-            ("Promo 2026-11-10 $12.5 (exp 2026-12-20) #1", "2026-12-20T10:00:00+09:00", 20),
-            ("Promo 2026-11-10 $12.5 (exp 2026-12-20) #2", "2026-12-20T21:00:00+09:00", 0),
-            ("Promo 2026-11-11 $12.5", "2026-12-20T21:00:00+09:00", 0),
-            ("Promo 2026-11-10 $7.25", "2026-12-21T09:00:00+09:00", 0),
+            ("anthropic · Promo 2026-11-10 $12.5 (exp 2026-12-20) #1", "2026-12-20T10:00:00+09:00", 20),
+            ("anthropic · Promo 2026-11-10 $12.5 (exp 2026-12-20) #2", "2026-12-20T21:00:00+09:00", 0),
+            ("anthropic · Promo 2026-11-11 $12.5", "2026-12-20T21:00:00+09:00", 0),
+            ("anthropic · Promo 2026-11-10 $7.25", "2026-12-21T09:00:00+09:00", 0),
             (f"{SAMPLE_MODEL} (exp 2027-01-09)", "2027-01-09T09:00:00+09:00", 0),
             (f"{SAMPLE_MODEL} (no expiry)", None, 0),
         ]
@@ -460,7 +476,7 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
     def test_name_is_normalized_or_defaulted(self):
         # 원 스크립트 --summary 처럼 공백(유니코드 공백 포함)을 하나로 줄이고, 이름이 없으면 "Promotional credit" 이에요.
         cases = [("  API   credit\t(Max) ", SAMPLE_MODEL), ("API　credit (Max)\n", SAMPLE_MODEL)]
-        cases += [(name, "Promotional credit 2026-11-06 $100")
+        cases += [(name, "anthropic · Promotional credit 2026-11-06 $100")
                   for name in (None, MISSING, "", "   ", 123, ["API credit (Max)"])]
         for name, model in cases:
             with self.subTest(name=name):
@@ -486,7 +502,7 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
                 with self.subTest(granted_at=granted_at, TZ=time_zone):
                     self.set_response(response(tranche(granted_at=granted_at)))
                     recs, _ = self.run_records(extra_env={"TZ": time_zone} if time_zone else None)
-                    self.assertEqual(recs, [{**SAMPLE_RECORD, "model": f"API credit (Max) {date} $100",
+                    self.assertEqual(recs, [{**SAMPLE_RECORD, "model": f"anthropic · API credit (Max) {date} $100",
                                              "granted_at": date}])
 
     def test_unreadable_granted_at_on_active_tranche_is_failure(self):
@@ -729,7 +745,7 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
                 # 크레딧이 한 건이면 합계도 같은 값이에요.
                 self.assertEqual((rec["total_used_percent"], rec["total_used_usd"], rec["total_granted_usd"]),
                                  (pct, used, total))
-                self.assertEqual(rec["model"], f"API credit (Max) 2026-11-06 {money}")
+                self.assertEqual(rec["model"], f"anthropic · API credit (Max) 2026-11-06 {money}")
                 self.assertIn(text, line)
 
     # (13) log_raw.py 는 실행하지 않고, 그 파일이 읽는 필드와 형식, 크레딧마다 시리즈가 갈리는지만 확인해요.
@@ -761,12 +777,13 @@ class ClaudeCreditsCollectTests(unittest.TestCase):
                     self.assertEqual(log_raw_kst(rec[key]), rec[key])
         # 대시보드 시리즈(service|metric|note)와 ingest 중복 제거 키(ts+service+metric+note)가 크레딧마다 달라요.
         # 한 번 실행한 줄은 collected_at(ts)이 같아서, note(= model)가 달라야 두 키가 모두 갈려요.
+        # 서비스는 OpenAI 크레딧과 같은 open-bot 이고, 출처는 note 앞의 "anthropic · " 로 갈려요.
         note_map = log_raw_note_map()
         series = [dashboard_series(rec, note_map) for rec in recs]
         self.assertEqual(series, [
-            f"claude|credit_used_pct|{SAMPLE_MODEL} (exp 2026-12-09)",
-            f"claude|credit_used_pct|{SAMPLE_MODEL} (exp 2027-01-09)",
-            "claude|credit_used_pct|Promo B 2026-11-20 $50",
+            "open-bot|credit_used_pct|anthropic · API credit (Max) 2026-11-06 $100 (exp 2026-12-09)",
+            "open-bot|credit_used_pct|anthropic · API credit (Max) 2026-11-06 $100 (exp 2027-01-09)",
+            "open-bot|credit_used_pct|anthropic · Promo B 2026-11-20 $50",
         ])
         self.assertEqual(len({rec["collected_at"] for rec in recs}), 1)
         self.assertEqual(len({(rec["collected_at"], s) for rec, s in zip(recs, series)}), len(recs))
@@ -794,9 +811,19 @@ CLAUDE_CREDITS_FUNC = 'claude_credits(){ NOW="$now" AGENT_SCRIPTS_DIR="$S" "$HER
 CLAUDE_CREDITS_RUN = "run claude-credits claude_credits; crc=$?; [ $crc -ne 0 ] && rc=$crc"
 OPENAI_FUNC = 'openai(){ NOW="$now" AGENT_SCRIPTS_DIR="$S" "$HERE/openai-credits-collect.sh"; }'
 OPENAI_RUN = "run openai openai; crc=$?; [ $crc -ne 0 ] && rc=$crc"
-# 사용량 수집(claude-usage.sh, raw 파일 _claude.jsonl)은 그대로예요. 크레딧은 _claude-credits.jsonl 에 따로 남아요.
+# 사용량 수집(claude-usage.sh, raw 파일 _claude.jsonl, service "claude")은 그대로예요.
+# 크레딧은 _claude-credits.jsonl 에 따로 남고 그 줄의 service 만 open-bot 이에요.
 CLAUDE_USAGE_FUNC = r'''claude(){ { $S/claude-usage.sh 2>/dev/null || { (cd /tmp && timeout 90 claude -p hi >/dev/null 2>&1); $S/claude-usage.sh; }; } | jq -c --arg now "$now" ".limits[] | {collected_at:\$now,service:\"claude\",model:(.scope.model.display_name // .scope.model.id // (if .kind==\"weekly_scoped\" then \"scoped\" else \"all models\" end)),period_start:null,period_end:.resets_at,$N,used_percent:(.percent|floor),limit_type:.kind,reset_at:.resets_at,source:\"claude-usage.sh\"}"; }'''
 CLAUDE_USAGE_RUN = "run claude claude; crc=$?; [ $crc -ne 0 ] && rc=$crc"
+
+# openai 작업도 함께 돌릴 때 쓰는 가짜 openai-billing-credit-grants.sh 와 키예요(--summary 로 불러야 응답해요).
+FAKE_OPENAI_SCRIPT = r"""#!/usr/bin/env bash
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[ "${1:-}" = "--summary" ] || exit 1
+cat "$here/fake.openai-summary.json"
+"""
+FAKE_OPENAI_KEY = "sess-FAKEtestKEY0123456789abcdefXYZ"
+OPENAI_VARS = ("OPENAI_SESSION_KEY", "OPENAI_ORG_ID")
 
 
 class CollectAllClaudeCreditsTests(unittest.TestCase):
@@ -808,7 +835,7 @@ class CollectAllClaudeCreditsTests(unittest.TestCase):
         self.agent = Path(tmp.name) / "agent-scripts"
         self.agent.mkdir()
 
-    def call_run(self, func_def, func_name):
+    def call_run(self, func_def, func_name, job="claude-credits"):
         script = "\n".join([
             f"R='{self.raw}'", f"S='{self.agent}'", f"HERE='{REPO / 'bin'}'",
             "ts=2026-12-03_1605", "now=" + NOW,
@@ -816,12 +843,12 @@ class CollectAllClaudeCreditsTests(unittest.TestCase):
             "rc=0",
             _run_function_source(),
             func_def,
-            f"run claude-credits {func_name}; crc=$?",
+            f"run {job} {func_name}; crc=$?",
             'echo "RET=$crc"',
         ])
-        env = {k: v for k, v in os.environ.items() if k not in KEY_VARS}
+        env = {k: v for k, v in os.environ.items() if k not in KEY_VARS + OPENAI_VARS}
         proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
-        for secret in (FAKE_KEY, FAKE_ORG, FAKE_ID_PREFIX):
+        for secret in (FAKE_KEY, FAKE_ORG, FAKE_ID_PREFIX, FAKE_OPENAI_KEY):
             self.assertNotIn(secret, proc.stdout + proc.stderr)
         return proc
 
@@ -848,7 +875,8 @@ class CollectAllClaudeCreditsTests(unittest.TestCase):
         self.assertEqual(self.files(), [])
 
     def test_success_writes_file(self):
-        proc = self.call_run("svc(){ echo '{\"service\":\"claude\"}'; }", "svc")
+        # 레코드의 service 는 open-bot 이어도 raw 파일명은 작업 이름 claude-credits 그대로예요.
+        proc = self.call_run("svc(){ echo '{\"service\":\"open-bot\"}'; }", "svc")
         self.assertIn(f"OK {self.raw}/2026-12-03_1605_claude-credits.jsonl", proc.stdout)
         self.assertIn("RET=0", proc.stdout)
         self.assertEqual(self.files(), ["2026-12-03_1605_claude-credits.jsonl"])
@@ -903,7 +931,8 @@ class CollectAllClaudeCreditsTests(unittest.TestCase):
         self.assertIn("RET=0", proc.stdout)
         self.assertEqual(self.files(), [out.name])
         lines = out.read_text().splitlines()
-        self.assertEqual([json.loads(line)["model"] for line in lines], ["Promo B 2026-11-20 $50", SAMPLE_MODEL])
+        self.assertEqual([(json.loads(line)["service"], json.loads(line)["model"]) for line in lines],
+                         [("open-bot", "anthropic · Promo B 2026-11-20 $50"), ("open-bot", SAMPLE_MODEL)])
         self.assertEqual(out.read_text(), "".join(line + "\n" for line in lines))
 
     def test_all_expired_writes_total_line_not_skip(self):
@@ -914,6 +943,45 @@ class CollectAllClaudeCreditsTests(unittest.TestCase):
         self.assertIn(f"OK {out}", proc.stdout)
         self.assertNotIn("SKIP", proc.stdout)
         self.assertEqual([json.loads(line) for line in out.read_text().splitlines()], [total_record(SAMPLE_TOTALS)])
+
+    def test_open_bot_series_stay_apart_across_providers(self):
+        # collect-all.sh 한 번의 실행에서 openai 와 claude-credits 는 같은 now(ts)로 service open-bot,
+        # metric credit_used_pct 줄을 내요. 그래서 대시보드 시리즈(service|metric|note)와 ingest 중복 제거 키
+        # (ts+service+metric+note)를 가르는 건 note 앞의 출처 제공자예요. 접두사 뒤 라벨이 같아도
+        # (아래는 둘 다 "Credit grant 2026-11-15 $100") 겹치지 않고, 크레딧마다 사용률과 리셋이 따로예요.
+        # raw 파일명과 OK 로그의 이름은 작업 이름(openai, claude-credits) 그대로예요.
+        env_file = self.install_fake_upstream(response(tranche(name="Credit grant", granted_at="2026-11-15T00:00:00Z")))
+        with env_file.open("a") as f:
+            f.write(f"OPENAI_SESSION_KEY={FAKE_OPENAI_KEY}\n")
+        upstream = self.agent / "openai-billing-credit-grants.sh"
+        upstream.write_text(FAKE_OPENAI_SCRIPT)
+        upstream.chmod(0o755)
+        (self.agent / "fake.openai-summary.json").write_text(json.dumps({
+            "total": {"used_usd": 11.7, "granted_usd": 100.0, "used_percent": 11.7},
+            "grants": [{"received": "2026-11-15", "state": "Available", "expires": "2027-03-01",
+                        "expires_at": "2027-03-01T15:30:00+09:00",
+                        "used_usd": 11.7, "granted_usd": 100.0, "used_percent": 11.7}]}))
+
+        outs = []
+        for job, func in (("openai", "openai"), ("claude-credits", "claude_credits")):
+            proc = self.call_run(_function_line(func), func, job=job)
+            out = self.raw / f"2026-12-03_1605_{job}.jsonl"
+            self.assertIn(f"OK {out}", proc.stdout)
+            self.assertIn("RET=0", proc.stdout)
+            outs.append(out)
+        self.assertEqual(self.files(), ["2026-12-03_1605_claude-credits.jsonl", "2026-12-03_1605_openai.jsonl"])
+
+        recs = [json.loads(line) for out in outs for line in out.read_text().splitlines()]
+        note_map = log_raw_note_map()
+        series = [dashboard_series(rec, note_map) for rec in recs]
+        self.assertEqual(series, [
+            "open-bot|credit_used_pct|openai · Credit grant 2026-11-15 $100",
+            "open-bot|credit_used_pct|anthropic · Credit grant 2026-11-15 $100",
+        ])
+        self.assertEqual({rec["collected_at"] for rec in recs}, {NOW})
+        self.assertEqual(len({(rec["collected_at"], s) for rec, s in zip(recs, series)}), len(recs))
+        self.assertEqual([(rec["used_percent"], rec["reset_at"]) for rec in recs],
+                         [(11.7, "2027-03-01T15:30:00+09:00"), (39.95, SAMPLE_RESET)])
 
     def test_collect_all_wires_claude_credits(self):
         lines = COLLECT_ALL.read_text().splitlines()

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # OpenAI Platform 크레딧 사용률을 Available(사용 가능) 지급 건마다 raw 레코드 JSON 한 줄씩 stdout에 내요
-# (collect-all.sh 의 openai 서비스). 대시보드에는 건마다 자기 사용률과 리셋(그 건의 만료 시각)을 가진
-# credit_used_pct 시리즈로 따로 보여요(시리즈를 가르는 note 는 줄의 model 라벨이에요).
+# (collect-all.sh 의 openai 작업, raw 파일 _openai.jsonl). 레코드의 service 는 "open-bot" 이에요. 대시보드에는
+# Claude Platform 프로모션 크레딧(claude-credits-collect.sh)과 함께 서비스 open-bot 아래에서, 건마다 자기 사용률과
+# 리셋(그 건의 만료 시각)을 가진 credit_used_pct 시리즈로 따로 보여요.
+# 시리즈를 가르는 note 는 줄의 model 이고, 출처 제공자를 앞에 붙인 "openai · <라벨>" 이에요.
 # agent-scripts 의 openai-billing-credit-grants.sh 를 --summary 로 실행해요(기본 출력은 원본 JSON이라 꼭 명시해요).
 #
 # 종료코드:
@@ -115,9 +117,13 @@ check_available '.granted_usd | type == "number"' \
 #   기본은 "Credit grant <received> $<granted_usd>"이고 금액이 정수면 소수점 없이 써요(100.0 → $100).
 #   같은 라벨이 겹치면 겹치는 건에 reset_at 이 있으면 " (exp <reset_at 의 앞 10자 YYYY-MM-DD>)"를,
 #   reset_at 이 null 이면 " (no expiry)"를 붙이고, 그래도 겹치면 줄 순서대로 " #1", " #2" … 를 붙여요.
+#   마지막에 모든 줄(합계 줄 포함)의 model 앞에 출처 제공자 "openai · " 를 붙여요(예: "openai · Credit grant 2026-11-15 $100").
+#   서비스 open-bot 에는 Claude 크레딧("anthropic · …")도 있고 collect-all.sh 한 번의 실행에서 ts 도 같아서,
+#   대시보드 시리즈와 ingest 중복 제거 키(ts+service+metric+note)에서 둘을 가르는 건 이 접두사예요.
+#   접두사는 모든 줄에 같아서 겹침 판정은 접두사를 붙이기 전이든 후든 결과가 같아요.
 # used_percent(--summary 가 소수 둘째 자리로 낸 값)·used_usd·granted_usd 는 반올림하지 않고 그대로 숫자로 둬요.
 # 합계(total)는 대시보드에 따로 보이지 않게 각 줄의 total_* 필드로만 raw 에 남겨요. Available 건이 없을 때만
-# 서비스가 수집 없음으로 보이지 않도록 합계 한 줄(model "Platform credit grants", reset_at null)을 내요.
+# OpenAI 크레딧이 수집 없음으로 보이지 않도록 합계 한 줄(model "openai · Platform credit grants", reset_at null)을 내요.
 # 실패했을 때 일부 줄만 나가지 않도록 모든 줄을 다 만든 뒤에 출력해요.
 records=$(printf '%s\n' "$summary" | jq -c --arg now "$now" "$expiry_defs"'
   def money: if . == floor then floor | tostring else tostring end;
@@ -141,7 +147,7 @@ records=$(printf '%s\n' "$summary" | jq -c --arg now "$now" "$expiry_defs"'
            used_usd: $t.used_usd, granted_usd: $t.granted_usd, received: null, expires: null}]
     else . end
   | .[]
-  | {collected_at: $now, service: "openai", model,
+  | {collected_at: $now, service: "open-bot", model: "openai · \(.model)",
      period_start: null, period_end: null,
      input_tokens: null, output_tokens: null, total_tokens: null, cost_usd: null,
      used_percent, limit_type: "credit", reset_at,

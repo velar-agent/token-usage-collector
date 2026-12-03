@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Claude Platform 프로모션 크레딧 사용률을 만료되지 않은 크레딧(promo tranche)마다 raw 레코드 JSON 한 줄씩 stdout에 내요
-# (collect-all.sh 의 claude-credits). 대시보드에는 크레딧마다 자기 사용률과 리셋(그 크레딧의 만료 시각)을 가진
-# credit_used_pct 시리즈로 따로 보여요(시리즈를 가르는 note 는 줄의 model 라벨이에요).
+# (collect-all.sh 의 claude-credits 작업, raw 파일 _claude-credits.jsonl). 레코드의 service 는 "open-bot" 이에요
+# (구독 사용량 _claude.jsonl 의 service "claude" 와 달라요). 대시보드에는 OpenAI 크레딧(openai-credits-collect.sh)과 함께
+# 서비스 open-bot 아래에서, 크레딧마다 자기 사용률과 리셋(그 크레딧의 만료 시각)을 가진 credit_used_pct 시리즈로 따로 보여요.
+# 시리즈를 가르는 note 는 줄의 model 이고, 출처 제공자를 앞에 붙인 "anthropic · <라벨>" 이에요.
 # agent-scripts 의 claude-organizations-prepaid-credits.sh 를 인자 없이 실행해 API 원본 JSON 을 받고 jq 로 계산해요.
 # --summary 는 사람이 읽는 텍스트(현지 시각, 금액 문자열)라 쓰지 않아요.
 # 청구 페이지의 Promotional credits 표처럼 promo_tranches 만 보고, 만료된 크레딧은 줄을 내지 않아요(합계에만 넣어요).
@@ -94,9 +96,14 @@ fi
 #   문자열이 아니거나 비면 "Promotional credit" 이에요. 지급액이 정수면 소수점 없이 써요(100.0 → $100).
 #   같은 라벨이 겹치면 겹치는 줄에 " (exp <만료 날짜>)"(만료가 없으면 " (no expiry)")를 붙이고,
 #   그래도 겹치면 줄 순서대로 " #1", " #2" … 를 붙여요.
+#   마지막에 모든 줄(합계 줄 포함)의 model 앞에 출처 제공자 "anthropic · " 를 붙여요
+#   (예: "anthropic · API credit (Max) 2026-11-06 $100"). 서비스 open-bot 에는 OpenAI 크레딧("openai · …")도 있고
+#   collect-all.sh 한 번의 실행에서 ts 도 같아서, 대시보드 시리즈와 ingest 중복 제거 키(ts+service+metric+note)에서
+#   둘을 가르는 건 이 접두사예요. 접두사는 모든 줄에 같아서 겹침 판정은 접두사를 붙이기 전이든 후든 결과가 같아요.
 # 합계(만료된 크레딧까지 포함)는 대시보드에 따로 보이지 않게 각 줄의 total_* 필드로만 raw 에 남겨요.
-#   크레딧이 있는데 모두 만료됐으면 서비스가 수집 없음으로 보이지 않도록 합계 한 줄(model "Platform promotional credits",
-#   reset_at null)을 내요. 합계에 넣을 크레딧이 하나도 없으면(모두 만료됐고 금액이 이상함) 합계 값은 null 이에요.
+#   크레딧이 있는데 모두 만료됐으면 Claude 크레딧이 수집 없음으로 보이지 않도록 합계 한 줄
+#   (model "anthropic · Platform promotional credits", reset_at null)을 내요.
+#   합계에 넣을 크레딧이 하나도 없으면(모두 만료됐고 금액이 이상함) 합계 값은 null 이에요.
 # shellcheck disable=SC2016
 program='
 def stop($tag; $msg): error({tag: $tag, msg: $msg});
@@ -172,7 +179,7 @@ try (
     then [{model: "Platform promotional credits", used_percent: $total.used_percent, reset_at: null,
            used_usd: $total.used_usd, granted_usd: $total.granted_usd, granted_at: null, expires: null}]
     else . end
-  | map({collected_at: $now, service: "claude", model,
+  | map({collected_at: $now, service: "open-bot", model: "anthropic · \(.model)",
          period_start: null, period_end: null,
          input_tokens: null, output_tokens: null, total_tokens: null, cost_usd: null,
          used_percent, limit_type: "credit", reset_at,
