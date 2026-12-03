@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# OpenAI Platform 크레딧 사용률을 raw 레코드 JSON 한 줄로 stdout에 내요(collect-all.sh 의 openai 서비스).
+# OpenAI Platform 크레딧 사용률을 Available(사용 가능) 지급 건마다 raw 레코드 JSON 한 줄씩 stdout에 내요
+# (collect-all.sh 의 openai 서비스). 대시보드에는 건마다 자기 사용률과 리셋(그 건의 만료 시각)을 가진
+# credit_used_pct 시리즈로 따로 보여요(시리즈를 가르는 note 는 줄의 model 라벨이에요).
 # agent-scripts 의 openai-billing-credit-grants.sh 를 --summary 로 실행해요(기본 출력은 원본 JSON이라 꼭 명시해요).
 #
 # 종료코드:
-#   0  레코드 한 줄을 냈어요.
+#   0  레코드를 냈어요. Available 건마다 한 줄(만료가 이른 순)이고, Available 건이 없으면 합계 한 줄이에요.
 #   78 설정이 안 돼서 건너뛰어요(EX_CONFIG). stdout은 비우고 stderr에 이유 한 줄을 남겨요.
 #      스크립트가 없거나 실행할 수 없을 때, 세션 키가 없을 때, 지급된 크레딧이 없을 때(total null)예요.
 #   1  키가 있는데 조회가 실패했어요(401/403/네트워크/JSON 오류 등). 원 스크립트의 stderr를 그대로 둬요.
+#      --summary 모양이 맞지 않을 때(total, Available 건의 만료·used_percent·received·granted_usd)도 실패예요.
+#      이때는 stdout을 비우고 stderr에 이유 한 줄을 남겨요.
 #
 # 키 값은 어디에도 출력하지 않아요. .env 는 키가 있는지만 grep -q 로 확인하고 값은 읽지 않아요.
 # 원 스크립트의 오류 메시지는 키를 담지 않도록 만들어져 있어서 그대로 통과시켜요.
@@ -83,23 +87,66 @@ expiry_defs='
 
 # (d) 맞춘 만료 시각이 이 형식이 아니면 건너뛰지 않고 실패로 둬요.
 #     log_raw.py 의 kst()(datetime.fromisoformat)가 읽지 못하는 reset_at 을 raw 에 남기지 않으려고요.
+#     $ 는 끝 줄바꿈 앞에서도 맞아서 \z 로 문자열 끝을 확인해요(fromisoformat 은 끝 줄바꿈을 거부해요).
 printf '%s\n' "$summary" | jq -e "$expiry_defs"'
   available_expiries
-  | all(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\+09:00$"))
+  | all(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\+09:00\\z"))
 ' >/dev/null 2>&1 ||
   fail "openai-billing-credit-grants.sh --summary has an invalid expiry on an Available grant (expected expires_at YYYY-MM-DDTHH:MM:SS+09:00 or expires YYYY-MM-DD)."
 
-# reset_at 은 Available 건 중 가장 이른 만료 시각이에요. 크레딧 만료는 사용량이 0으로 돌아가는 초기화가 아니라
-# 남은 크레딧이 사라지는 시각이에요. 모두 같은 형식이라 문자열 비교로 가장 이른 시각을 골라요. 없으면 null 이에요.
-# used_percent 는 --summary 가 준 값(소수 둘째 자리)을 반올림하지 않고 그대로 숫자로 둬요.
-# next_expires 는 Available 건 중 만료일이 있는 것의 가장 이른 날짜예요(YYYY-MM-DD 라 문자열 비교로 충분해요).
-printf '%s\n' "$summary" | jq -c --arg now "$now" "$expiry_defs"'
+# (e) 건별 줄의 사용률과 라벨을 만들 수 없으면 건너뛰지 않고 실패로 둬요. 줄을 내는 Available 건만 검사해요.
+#     received 도 라벨에 들어가서 (d)처럼 \z 로 문자열 끝을 확인해요.
+check_available(){
+  printf '%s\n' "$summary" | jq -e "[.grants[]? | select(.state == \"Available\") | $1] | all" >/dev/null 2>&1 ||
+    fail "$2"
+}
+check_available '.used_percent | type == "number"' \
+  "openai-billing-credit-grants.sh --summary has a non-numeric used_percent on an Available grant."
+check_available '.received | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}\\z")' \
+  "openai-billing-credit-grants.sh --summary has an invalid received date on an Available grant (expected YYYY-MM-DD)."
+check_available '.granted_usd | type == "number"' \
+  "openai-billing-credit-grants.sh --summary has a non-numeric granted_usd on an Available grant."
+
+# Available 건마다 한 줄이에요. reset_at 은 그 건의 만료 시각(위 expiry 로 맞춘 값)이고 만료가 없으면 null 이에요.
+# 크레딧 만료는 사용량이 0으로 돌아가는 초기화가 아니라 남은 크레딧이 사라지는 시각이에요.
+# 줄 순서는 만료가 이른 순(모두 같은 형식이라 문자열 비교), 만료 없는 건은 맨 뒤, 같으면 received 순이에요.
+# jq 의 sort_by 는 안정 정렬이라 그래도 같은 건은 --summary 순서를 따라요.
+# model 은 대시보드 시리즈를 가르는 note 라 건마다 달라야 하고 실행마다 같아야 해요(그래서 사용액은 넣지 않아요).
+#   기본은 "Credit grant <received> $<granted_usd>"이고 금액이 정수면 소수점 없이 써요(100.0 → $100).
+#   같은 라벨이 겹치면 겹치는 건에 reset_at 이 있으면 " (exp <reset_at 의 앞 10자 YYYY-MM-DD>)"를,
+#   reset_at 이 null 이면 " (no expiry)"를 붙이고, 그래도 겹치면 줄 순서대로 " #1", " #2" … 를 붙여요.
+# used_percent(--summary 가 소수 둘째 자리로 낸 값)·used_usd·granted_usd 는 반올림하지 않고 그대로 숫자로 둬요.
+# 합계(total)는 대시보드에 따로 보이지 않게 각 줄의 total_* 필드로만 raw 에 남겨요. Available 건이 없을 때만
+# 서비스가 수집 없음으로 보이지 않도록 합계 한 줄(model "Platform credit grants", reset_at null)을 내요.
+# 실패했을 때 일부 줄만 나가지 않도록 모든 줄을 다 만든 뒤에 출력해요.
+records=$(printf '%s\n' "$summary" | jq -c --arg now "$now" "$expiry_defs"'
+  def money: if . == floor then floor | tostring else tostring end;
+  def shared($rows): .model as $m | [$rows[] | select(.model == $m)] | length > 1;
   .total as $t
-  | {collected_at: $now, service: "openai", model: "Platform credit grants",
+  | [.grants[]? | select(.state == "Available")
+     | {model: "Credit grant \(.received) $\(.granted_usd | money)",
+        used_percent, reset_at: [expiry][0], used_usd, granted_usd, received, expires}]
+  | sort_by([.reset_at == null, .reset_at, .received])
+  | . as $rows
+  | map(if shared($rows)
+        then .model += (if .reset_at == null then " (no expiry)" else " (exp \(.reset_at[:10]))" end)
+        else . end)
+  | . as $rows
+  | [range(length) as $i | $rows[$i]
+     | if shared($rows)
+       then .model += " #\([$rows[:$i][] | select(.model == $rows[$i].model)] | length + 1)"
+       else . end]
+  | if length == 0
+    then [{model: "Platform credit grants", used_percent: $t.used_percent, reset_at: null,
+           used_usd: $t.used_usd, granted_usd: $t.granted_usd, received: null, expires: null}]
+    else . end
+  | .[]
+  | {collected_at: $now, service: "openai", model,
      period_start: null, period_end: null,
      input_tokens: null, output_tokens: null, total_tokens: null, cost_usd: null,
-     used_percent: $t.used_percent, limit_type: "credit", reset_at: (available_expiries | min),
+     used_percent, limit_type: "credit", reset_at,
      source: "openai-billing-credit-grants.sh",
-     used_usd: $t.used_usd, granted_usd: $t.granted_usd,
-     next_expires: ([.grants[]? | select(.state == "Available" and .expires != null) | .expires] | min)}
-' || fail "Could not build the OpenAI credits record."
+     used_usd, granted_usd, received, expires,
+     total_used_percent: $t.used_percent, total_used_usd: $t.used_usd, total_granted_usd: $t.granted_usd}
+') || fail "Could not build the OpenAI credits record."
+printf '%s\n' "$records"

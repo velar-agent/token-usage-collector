@@ -6,6 +6,7 @@ AGENT_SCRIPTS_DIR 로 가리켜요. collect-all.sh 는 통째로 실행하지 �
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ FAKE_KEY = "sess-FAKEtestKEY0123456789abcdefXYZ"
 KST = timezone(timedelta(hours=9))
 
 # expires_at 은 agent-scripts --summary 처럼 expires 와 같은 날의 +09:00 시각이에요.
-# 가장 이른 Available 만료는 2027-01-31T08:44:47+09:00 이에요(자정이 아니에요).
+# 가장 이른 Available 만료는 2027-01-31T08:44:47+09:00 이에요(자정이 아니에요). Available 은 두 건이라 줄도 두 개예요.
 SUMMARY_OK = {
     "total": {"used_usd": 61.7, "granted_usd": 250.0, "used_percent": 24.68},
     "grants": [
@@ -45,9 +46,25 @@ SUMMARY_OK = {
 }
 
 
+# 수집기는 Available 건의 received·granted_usd·used_percent 형식도 검사해요. 테스트가 주지 않은 값은 이걸로 채워요.
+GRANT_DEFAULTS = {"received": "2026-10-01", "used_usd": 0.0, "granted_usd": 50.0, "used_percent": 0.0}
+MISSING = object()  # 테스트 케이스에서 키를 아예 빼라는 표시예요.
+
+
 def summary_with(*grants):
-    """SUMMARY_OK 의 total 에 주어진 grants 만 붙여요. 수집기는 grants 의 state·expires·expires_at 만 봐요."""
-    return {"total": SUMMARY_OK["total"], "grants": list(grants)}
+    """SUMMARY_OK 의 total 에 주어진 grants 만 붙여요. 빠진 received·used_usd·granted_usd·used_percent 는 기본값으로 채워요."""
+    return {"total": SUMMARY_OK["total"], "grants": [{**GRANT_DEFAULTS, **g} for g in grants]}
+
+
+def expected_record(model, used_percent, reset_at, used_usd, granted_usd, received, expires):
+    """SUMMARY_OK 합계(24.68% = $61.7 / $250)를 담은 기대 레코드를 키 순서대로 만들어요."""
+    return {"collected_at": NOW, "service": "openai", "model": model,
+            "period_start": None, "period_end": None,
+            "input_tokens": None, "output_tokens": None, "total_tokens": None, "cost_usd": None,
+            "used_percent": used_percent, "limit_type": "credit", "reset_at": reset_at,
+            "source": "openai-billing-credit-grants.sh",
+            "used_usd": used_usd, "granted_usd": granted_usd, "received": received, "expires": expires,
+            "total_used_percent": 24.68, "total_used_usd": 61.7, "total_granted_usd": 250.0}
 
 
 def log_raw_kst(value):
@@ -72,7 +89,8 @@ EXPECTED_KEYS = [
     "collected_at", "service", "model", "period_start", "period_end",
     "input_tokens", "output_tokens", "total_tokens", "cost_usd",
     "used_percent", "limit_type", "reset_at", "source",
-    "used_usd", "granted_usd", "next_expires",
+    "used_usd", "granted_usd", "received", "expires",
+    "total_used_percent", "total_used_usd", "total_granted_usd",
 ]
 
 
@@ -109,11 +127,14 @@ class OpenAICreditsCollectTests(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, proc.stderr)
         return proc
 
-    def collect_record(self, summary, **extra_env):
+    def collect_records(self, summary, **extra_env):
         self.set_summary(summary)
         proc = self.run_collect(env_key=FAKE_KEY, **extra_env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        return json.loads(proc.stdout)
+        recs = [json.loads(line) for line in proc.stdout.splitlines()]
+        for rec in recs:
+            self.assertEqual(list(rec), EXPECTED_KEYS)
+        return recs
 
     def called(self):
         return (self.dir / "calls.log").exists()
@@ -124,86 +145,211 @@ class OpenAICreditsCollectTests(unittest.TestCase):
         self.assertIn("skipping OpenAI credits", proc.stderr)
         self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
 
-    # (1)
-    def test_summary_becomes_one_record(self):
+    def assert_fail(self, proc, message):
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn(message, proc.stderr)
+        self.assertNotIn("skipping", proc.stderr)
+        self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+
+    # (1) Available 건마다 한 줄이고 만료가 이른 순이에요. Pending/Inactive/Expired 건과 합계 줄은 없어요.
+    def test_each_available_grant_becomes_one_record(self):
         proc = self.run_collect(env_key=FAKE_KEY)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         lines = proc.stdout.splitlines()
-        self.assertEqual(len(lines), 1)
-        rec = json.loads(lines[0])
-        self.assertEqual(list(rec), EXPECTED_KEYS)
-        self.assertEqual(rec, {
-            "collected_at": NOW, "service": "openai", "model": "Platform credit grants",
-            "period_start": None, "period_end": None,
-            "input_tokens": None, "output_tokens": None, "total_tokens": None, "cost_usd": None,
-            "used_percent": 24.68, "limit_type": "credit", "reset_at": "2027-01-31T08:44:47+09:00",
-            "source": "openai-billing-credit-grants.sh",
-            "used_usd": 61.7, "granted_usd": 250.0, "next_expires": "2027-01-31",
-        })
-        self.assertIn('"used_percent":24.68', lines[0])  # 반올림하지 않은 숫자 그대로
-        # log_raw.py 의 kst() 를 거쳐도 그대로예요.
-        self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+        self.assertEqual(len(lines), 2, proc.stdout)
+        recs = [json.loads(line) for line in lines]
+        for rec in recs:
+            self.assertEqual(list(rec), EXPECTED_KEYS)
+        self.assertEqual(recs, [
+            expected_record("Credit grant 2026-10-01 $50", 0.0, "2027-01-31T08:44:47+09:00",
+                            0.0, 50.0, "2026-10-01", "2027-01-31"),
+            expected_record("Credit grant 2026-11-15 $100", 11.7, "2027-03-01T15:30:00+09:00",
+                            11.7, 100.0, "2026-11-15", "2027-03-01"),
+        ])
+        self.assertIn('"used_percent":11.7,', lines[1])  # 반올림하지 않은 숫자 그대로
+        self.assertIn('"total_used_percent":24.68,', lines[1])
+        self.assertNotIn("Platform credit grants", proc.stdout)
+        for rec in recs:
+            # log_raw.py 의 kst() 를 거쳐도 그대로예요.
+            self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
         self.assertEqual((self.dir / "calls.args").read_text(), "--summary\n")
         self.assertEqual((self.dir / "calls.stdin").read_text().strip(), "notty")
 
-    def test_next_expires_null_without_available_expiry(self):
+    def test_grant_without_expiry_has_null_reset_at(self):
         summary = json.loads(json.dumps(SUMMARY_OK))
         for g in summary["grants"]:
             if g["state"] == "Available":
                 g["expires"] = None
                 g["expires_at"] = None
-        self.set_summary(summary)
-        proc = self.run_collect(env_key=FAKE_KEY)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        rec = json.loads(proc.stdout)
-        self.assertIsNone(rec["next_expires"])
-        self.assertIsNone(rec["reset_at"])
+        recs = self.collect_records(summary)
+        # 만료가 없는 건끼리는 받은 날짜 순이에요.
+        self.assertEqual([(r["model"], r["reset_at"], r["expires"]) for r in recs], [
+            ("Credit grant 2026-10-01 $50", None, None),
+            ("Credit grant 2026-11-15 $100", None, None),
+        ])
+
+    # 라벨은 받은 날짜와 지급액(정수면 소수점 없이)이에요. 같은 날 받은 같은 금액이면 (exp 만료일)/(no expiry)를,
+    #     그래도 겹치면 줄 순서(만료 이른 순, 만료 없는 건은 맨 뒤, 같으면 받은 날짜 순)대로 #1, #2 를 붙여요.
+    #     입력 순서를 뒤집어도 줄 순서와 라벨은 같아요.
+    def test_labels_are_distinct_per_grant(self):
+        grants = [
+            {"received": "2026-11-01", "granted_usd": 100.0, "expires": "2027-03-01",
+             "expires_at": "2027-03-01T10:00:00+09:00"},
+            {"received": "2026-11-02", "granted_usd": 12.5, "expires": "2027-04-01",
+             "expires_at": "2027-04-01T18:00:00+09:00"},
+            {"received": "2026-11-03", "granted_usd": 10, "expires": None, "expires_at": None},
+            {"received": "2026-11-01", "granted_usd": 100, "expires": "2027-02-01",
+             "expires_at": "2027-02-01T10:00:00+09:00"},
+            {"received": "2026-11-04", "granted_usd": 20.0, "expires": None, "expires_at": None},
+            {"received": "2026-11-02", "granted_usd": 12.5, "expires": "2027-04-01",
+             "expires_at": "2027-04-01T06:00:00+09:00"},
+            {"received": "2026-11-04", "granted_usd": 20.0, "expires": "2027-05-01",
+             "expires_at": "2027-05-01T10:00:00+09:00"},
+            {"received": "2026-11-05", "granted_usd": 7.25, "expires": "2027-06-01",
+             "expires_at": "2027-06-01T10:00:00+09:00"},
+        ]
+        expected = [
+            ("Credit grant 2026-11-01 $100 (exp 2027-02-01)", "2027-02-01T10:00:00+09:00", "2027-02-01"),
+            ("Credit grant 2026-11-01 $100 (exp 2027-03-01)", "2027-03-01T10:00:00+09:00", "2027-03-01"),
+            ("Credit grant 2026-11-02 $12.5 (exp 2027-04-01) #1", "2027-04-01T06:00:00+09:00", "2027-04-01"),
+            ("Credit grant 2026-11-02 $12.5 (exp 2027-04-01) #2", "2027-04-01T18:00:00+09:00", "2027-04-01"),
+            ("Credit grant 2026-11-04 $20 (exp 2027-05-01)", "2027-05-01T10:00:00+09:00", "2027-05-01"),
+            ("Credit grant 2026-11-05 $7.25", "2027-06-01T10:00:00+09:00", "2027-06-01"),
+            ("Credit grant 2026-11-03 $10", None, None),
+            ("Credit grant 2026-11-04 $20 (no expiry)", None, None),
+        ]
+        for label, order in (("as given", grants), ("reversed", grants[::-1])):
+            with self.subTest(label):
+                recs = self.collect_records(summary_with(*({"state": "Available", **g} for g in order)))
+                self.assertEqual([(r["model"], r["reset_at"], r["expires"]) for r in recs], expected)
+                models = [r["model"] for r in recs]
+                self.assertEqual(len(set(models)), len(models), models)
+
+    # 겹친 라벨의 접미사는 reset_at 으로만 정해요. reset_at 이 있으면 expires 가 없거나 날짜가 달라도
+    # (exp <reset_at 의 앞 10자>)예요. reset_at 이 null 인 건만 (no expiry)예요.
+    def test_label_suffix_follows_reset_at(self):
+        cases = {
+            "expires date differs from reset_at": (
+                [{"expires": None, "expires_at": None},
+                 {"expires": "2027-01-31", "expires_at": "2026-12-13T08:44:47+09:00"}],
+                [("Credit grant 2026-11-06 $30 (exp 2026-12-13)", "2026-12-13T08:44:47+09:00", "2027-01-31"),
+                 ("Credit grant 2026-11-06 $30 (no expiry)", None, None)]),
+            "ISO expires_at without expires": (
+                [{"expires": None, "expires_at": None},
+                 {"expires": None, "expires_at": "2027-07-01T09:00:00+09:00"}],
+                [("Credit grant 2026-11-06 $30 (exp 2027-07-01)", "2027-07-01T09:00:00+09:00", None),
+                 ("Credit grant 2026-11-06 $30 (no expiry)", None, None)]),
+            # 1797119087 은 2026-12-12T23:44:47Z 라서, 날짜는 KST 로 맞춘 reset_at 의 2026-12-13 이에요.
+            "unix expires_at without expires": (
+                [{"expires": "2027-01-31", "expires_at": "2027-01-31T08:44:47+09:00"},
+                 {"expires": None, "expires_at": 1797119087}],
+                [("Credit grant 2026-11-06 $30 (exp 2026-12-13)", "2026-12-13T08:44:47+09:00", None),
+                 ("Credit grant 2026-11-06 $30 (exp 2027-01-31)", "2027-01-31T08:44:47+09:00", "2027-01-31")]),
+        }
+        for label, (grants, expected) in cases.items():
+            with self.subTest(label):
+                recs = self.collect_records(summary_with(*(
+                    {"state": "Available", "received": "2026-11-06", "granted_usd": 30.0, **g} for g in grants)))
+                self.assertEqual([(r["model"], r["reset_at"], r["expires"]) for r in recs], expected)
 
     # (a) expires_at 의 실제 시각을 그대로 써요. 자정으로 내리지 않아요.
     def test_reset_at_keeps_full_expiry_time(self):
-        rec = self.collect_record(summary_with(
+        recs = self.collect_records(summary_with(
             {"state": "Available", "expires": "2026-12-13", "expires_at": "2026-12-13T08:44:47+09:00"}))
-        self.assertEqual(rec["reset_at"], "2026-12-13T08:44:47+09:00")
-        self.assertEqual(rec["next_expires"], "2026-12-13")
-        self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+        self.assertEqual([(r["reset_at"], r["expires"]) for r in recs],
+                         [("2026-12-13T08:44:47+09:00", "2026-12-13")])
+        self.assertEqual(log_raw_kst(recs[0]["reset_at"]), recs[0]["reset_at"])
 
-    # (b) expires_at 이 없는 구버전 --summary 는 expires 날짜의 00:00:00+09:00 으로 폴백해요.
+    # (b) expires_at 이 없는 구버전 --summary 는 건마다 expires 날짜의 00:00:00+09:00 으로 폴백해요.
     def test_reset_at_falls_back_to_midnight_without_expires_at(self):
         summary = json.loads(json.dumps(SUMMARY_OK))
         for g in summary["grants"]:
             del g["expires_at"]
-        rec = self.collect_record(summary)
-        self.assertEqual(rec["reset_at"], "2027-01-31T00:00:00+09:00")
-        self.assertEqual(rec["next_expires"], "2027-01-31")
-        self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+        recs = self.collect_records(summary)
+        self.assertEqual([(r["model"], r["reset_at"], r["expires"]) for r in recs], [
+            ("Credit grant 2026-10-01 $50", "2027-01-31T00:00:00+09:00", "2027-01-31"),
+            ("Credit grant 2026-11-15 $100", "2027-03-01T00:00:00+09:00", "2027-03-01"),
+        ])
+        for rec in recs:
+            self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
 
-    # (c) Pending/Inactive/Expired 의 더 이른 만료는 무시하고 Available 만 봐요.
+    # (c) Pending/Inactive/Expired 건은 만료가 더 일러도 줄이 없어요. Available 건만 만료 순으로 나와요.
     def test_reset_at_ignores_earlier_expiry_of_other_states(self):
-        rec = self.collect_record(summary_with(
+        recs = self.collect_records(summary_with(
             {"state": "Pending", "expires": "2026-12-04", "expires_at": "2026-12-04T01:00:00+09:00"},
-            {"state": "Available", "expires": "2027-03-01", "expires_at": "2027-03-01T15:30:00+09:00"},
+            {"state": "Available", "received": "2026-11-15", "expires": "2027-03-01",
+             "expires_at": "2027-03-01T15:30:00+09:00"},
             {"state": "Inactive", "expires": "2026-12-05", "expires_at": "2026-12-05T02:00:00+09:00"},
-            {"state": "Available", "expires": "2027-02-01", "expires_at": "2027-02-01T12:34:56+09:00"},
+            {"state": "Available", "received": "2026-11-16", "expires": "2027-02-01",
+             "expires_at": "2027-02-01T12:34:56+09:00"},
             {"state": "Expired", "expires": "2026-11-30", "expires_at": "2026-11-30T03:00:00+09:00"},
         ))
-        self.assertEqual(rec["reset_at"], "2027-02-01T12:34:56+09:00")
-        self.assertEqual(rec["next_expires"], "2027-02-01")
+        self.assertEqual([(r["model"], r["reset_at"], r["expires"]) for r in recs], [
+            ("Credit grant 2026-11-16 $50", "2027-02-01T12:34:56+09:00", "2027-02-01"),
+            ("Credit grant 2026-11-15 $50", "2027-03-01T15:30:00+09:00", "2027-03-01"),
+        ])
 
-    # (d) 유닉스 초(소수 포함)도 +09:00 ISO 로 바꾸고, ISO 문자열과 섞여 있어도 가장 이른 시각을 골라요.
+    # (d) 유닉스 초(소수 포함)도 +09:00 ISO 로 바꾸고, ISO 문자열 건과 섞여 있어도 만료 순으로 줄을 내요.
     #     1797119087 은 2026-12-12T23:44:47Z 라서 UTC 로 포맷하면 하루 이른 23:44:47 이 나와요.
     #     box 는 Asia/Seoul 이라 시스템 시간대를 바꿔 가며 확인해요.
     def test_unix_expires_at_becomes_kst_iso(self):
         for expires_at in (1797119087, 1797119087.75):
             for time_zone in ("UTC0", "EST5", "KST-9"):
                 with self.subTest(expires_at=expires_at, time_zone=time_zone):
-                    rec = self.collect_record(summary_with(
+                    recs = self.collect_records(summary_with(
                         {"state": "Available", "expires": "2027-01-31",
                          "expires_at": "2027-01-31T08:44:47+09:00"},
                         {"state": "Available", "expires": "2026-12-13", "expires_at": expires_at},
                     ), TZ=time_zone)
-                    self.assertEqual(rec["reset_at"], "2026-12-13T08:44:47+09:00")
-                    self.assertEqual(rec["next_expires"], "2026-12-13")
-                    self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+                    self.assertEqual([(r["reset_at"], r["expires"]) for r in recs], [
+                        ("2026-12-13T08:44:47+09:00", "2026-12-13"),
+                        ("2027-01-31T08:44:47+09:00", "2027-01-31"),
+                    ])
+                    for rec in recs:
+                        self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+
+    # Available 건이 하나도 없으면 대시보드에서 수집 없음으로 보이지 않게 합계 한 줄만 내요.
+    def test_total_line_only_without_available_grants(self):
+        others = [g for g in SUMMARY_OK["grants"] if g["state"] != "Available"]
+        for label, grants in (("only other states", others), ("no grants", [])):
+            with self.subTest(label):
+                recs = self.collect_records({"total": SUMMARY_OK["total"], "grants": grants})
+                self.assertEqual(recs, [expected_record("Platform credit grants", 24.68, None,
+                                                        61.7, 250.0, None, None)])
+
+    def test_malformed_available_grant_is_failure(self):
+        # 대시보드 줄(사용률·라벨)을 만들 수 없으면 건너뛰지 않고 실패예요. 정상 건이 함께 있어도 한 줄도 내지 않아요.
+        percent_msg = "non-numeric used_percent on an Available grant"
+        received_msg = "invalid received date on an Available grant"
+        granted_msg = "non-numeric granted_usd on an Available grant"
+        cases = {
+            "used_percent null": ({"used_percent": None}, percent_msg),
+            "used_percent string": ({"used_percent": "0.0"}, percent_msg),
+            "used_percent missing": ({"used_percent": MISSING}, percent_msg),
+            "received slashes": ({"received": "2026/10/01"}, received_msg),
+            "received with time": ({"received": "2026-10-01T00:00:00+09:00"}, received_msg),
+            "received trailing newline": ({"received": "2026-10-01\n"}, received_msg),
+            "received empty": ({"received": ""}, received_msg),
+            "received null": ({"received": None}, received_msg),
+            "received number": ({"received": 20261001}, received_msg),
+            "received missing": ({"received": MISSING}, received_msg),
+            "granted_usd null": ({"granted_usd": None}, granted_msg),
+            "granted_usd string": ({"granted_usd": "50.0"}, granted_msg),
+            "granted_usd missing": ({"granted_usd": MISSING}, granted_msg),
+        }
+        good, bad_base = SUMMARY_OK["grants"][1], SUMMARY_OK["grants"][2]
+        for label, (changes, message) in cases.items():
+            with self.subTest(label):
+                bad = {k: v for k, v in {**bad_base, **changes}.items() if v is not MISSING}
+                self.set_summary({"total": SUMMARY_OK["total"], "grants": [good, bad]})
+                self.assert_fail(self.run_collect(env_key=FAKE_KEY), message)
+        with self.subTest("other states are not checked"):
+            junk = {"received": "someday", "granted_usd": "50", "used_percent": None}
+            recs = self.collect_records({"total": SUMMARY_OK["total"], "grants": [
+                g if g["state"] == "Available" else {**g, **junk} for g in SUMMARY_OK["grants"]]})
+            self.assertEqual([r["model"] for r in recs],
+                             ["Credit grant 2026-10-01 $50", "Credit grant 2026-11-15 $100"])
 
     def test_invalid_available_expiry_is_failure(self):
         # log_raw.py 가 읽지 못하는 reset_at 을 raw 에 남기지 않도록, Available 건의 만료 형식이 이상하면 실패예요.
@@ -215,6 +361,8 @@ class OpenAICreditsCollectTests(unittest.TestCase):
             "boolean": {"expires": "2027-01-31", "expires_at": True},
             "five-digit year": {"expires": "2027-01-31", "expires_at": 1e12},
             "malformed legacy expires": {"expires": "2027/01/31"},
+            # 정규식 끝이 $ 면 끝 줄바꿈 앞에서도 맞아서 통과했어요. \z 라서 실패예요(fromisoformat 도 거부해요).
+            "trailing newline": {"expires": "2027-01-31", "expires_at": "2027-01-31T08:44:47+09:00\n"},
         }
         for label, fields in cases.items():
             with self.subTest(label):
@@ -226,12 +374,12 @@ class OpenAICreditsCollectTests(unittest.TestCase):
                 self.assertNotIn("skipping", proc.stderr)
                 self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
         with self.subTest("other states are not checked"):
-            rec = self.collect_record(summary_with(
+            recs = self.collect_records(summary_with(
                 {"state": "Pending", "expires": "soon", "expires_at": "soon"},
                 {"state": "Expired", "expires_at": True},
                 {"state": "Available", "expires": "2027-01-31", "expires_at": "2027-01-31T08:44:47+09:00"},
             ))
-            self.assertEqual(rec["reset_at"], "2027-01-31T08:44:47+09:00")
+            self.assertEqual([r["reset_at"] for r in recs], ["2027-01-31T08:44:47+09:00"])
 
     # (2)
     def test_missing_key_skips(self):
@@ -266,7 +414,8 @@ class OpenAICreditsCollectTests(unittest.TestCase):
         proc = self.run_collect(env_key=FAKE_KEY)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.called())
-        self.assertEqual(json.loads(proc.stdout)["service"], "openai")
+        self.assertEqual([json.loads(line)["service"] for line in proc.stdout.splitlines()],
+                         ["openai", "openai"])
 
     def test_key_from_env_file_only(self):
         for text in (f"OPENAI_SESSION_KEY={FAKE_KEY}\n",
@@ -280,7 +429,7 @@ class OpenAICreditsCollectTests(unittest.TestCase):
                 proc = self.run_collect()
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertTrue(self.called())
-                self.assertEqual(len(proc.stdout.splitlines()), 1)
+                self.assertEqual(len(proc.stdout.splitlines()), 2)  # Available 두 건
 
     # (4)
     def test_missing_or_non_executable_script_skips(self):
@@ -388,6 +537,18 @@ class CollectAllRunTests(unittest.TestCase):
         self.assertIn(f"OK {self.raw}/2026-12-03_1605_openai.jsonl", proc.stdout)
         self.assertIn("RET=0", proc.stdout)
         self.assertEqual(self.files(), ["2026-12-03_1605_openai.jsonl"])
+
+    def test_multi_line_output_is_one_file(self):
+        # openai 수집기는 Available 건마다 한 줄이라 여러 줄을 내요. run() 은 그대로 한 파일로 OK 처리해요.
+        line1 = '{"service":"openai","model":"Credit grant 2026-10-01 $50"}'
+        line2 = '{"service":"openai","model":"Credit grant 2026-11-15 $100"}'
+        proc = self.call_run(f"echo {shlex.quote(line1)}; echo {shlex.quote(line2)}")
+        out = self.raw / "2026-12-03_1605_openai.jsonl"
+        self.assertIn(f"OK {out}", proc.stdout)
+        self.assertNotIn("FAIL", proc.stdout)
+        self.assertIn("RET=0 RC=0", proc.stdout)
+        self.assertEqual(self.files(), ["2026-12-03_1605_openai.jsonl"])
+        self.assertEqual(out.read_text(), line1 + "\n" + line2 + "\n")
 
     def test_empty_output_fails(self):
         proc = self.call_run("true")
