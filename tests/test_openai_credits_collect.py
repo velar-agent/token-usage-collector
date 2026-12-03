@@ -10,6 +10,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,22 +19,42 @@ COLLECT = REPO / "bin" / "openai-credits-collect.sh"
 COLLECT_ALL = REPO / "bin" / "collect-all.sh"
 NOW = "2026-12-03T16:05:01+09:00"
 FAKE_KEY = "sess-FAKEtestKEY0123456789abcdefXYZ"
+KST = timezone(timedelta(hours=9))
 
+# expires_at 은 agent-scripts --summary 처럼 expires 와 같은 날의 +09:00 시각이에요.
+# 가장 이른 Available 만료는 2027-01-31T08:44:47+09:00 이에요(자정이 아니에요).
 SUMMARY_OK = {
     "total": {"used_usd": 61.7, "granted_usd": 250.0, "used_percent": 24.68},
     "grants": [
         {"received": "2026-11-20", "state": "Pending", "expires": "2026-12-01",
+         "expires_at": "2026-12-01T10:00:00+09:00",
          "used_usd": 0.0, "granted_usd": 100.0, "used_percent": 0.0},
         {"received": "2026-11-15", "state": "Available", "expires": "2027-03-01",
+         "expires_at": "2027-03-01T15:30:00+09:00",
          "used_usd": 11.7, "granted_usd": 100.0, "used_percent": 11.7},
         {"received": "2026-10-01", "state": "Available", "expires": "2027-01-31",
+         "expires_at": "2027-01-31T08:44:47+09:00",
          "used_usd": 0.0, "granted_usd": 50.0, "used_percent": 0.0},
         {"received": "2026-09-01", "state": "Inactive", "expires": "2026-12-05",
+         "expires_at": "2026-12-05T23:59:59+09:00",
          "used_usd": 50.0, "granted_usd": 50.0, "used_percent": 100.0},
         {"received": "2026-06-01", "state": "Expired", "expires": "2026-09-01",
+         "expires_at": "2026-09-01T00:00:01+09:00",
          "used_usd": 0.0, "granted_usd": 50.0, "used_percent": 0.0},
     ],
 }
+
+
+def summary_with(*grants):
+    """SUMMARY_OK 의 total 에 주어진 grants 만 붙여요. 수집기는 grants 의 state·expires·expires_at 만 봐요."""
+    return {"total": SUMMARY_OK["total"], "grants": list(grants)}
+
+
+def log_raw_kst(value):
+    """bin/log_raw.py 의 kst() 한 줄을 옮겨 왔어요(log_raw.py 는 대시보드로 전송까지 해서 import 하지 않아요)."""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.astimezone(KST).replace(microsecond=0).isoformat()
+
 
 # 받은 인자를 한 줄에 하나씩, stdin 이 터미널인지를 기록하고, --summary 일 때 테스트가 지정한 JSON을 내요.
 FAKE_SCRIPT = r"""#!/usr/bin/env bash
@@ -73,11 +94,12 @@ class OpenAICreditsCollectTests(unittest.TestCase):
         env_file.write_text(text)
         env_file.chmod(0o600)
 
-    def run_collect(self, env_key=None):
+    def run_collect(self, env_key=None, **extra_env):
         env = {k: v for k, v in os.environ.items()
                if k not in ("OPENAI_SESSION_KEY", "OPENAI_ORG_ID")}
         env["AGENT_SCRIPTS_DIR"] = str(self.dir)
         env["NOW"] = NOW
+        env.update(extra_env)
         if env_key is not None:
             env["OPENAI_SESSION_KEY"] = env_key
         proc = subprocess.run([str(COLLECT)], env=env, capture_output=True, text=True,
@@ -86,6 +108,12 @@ class OpenAICreditsCollectTests(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, proc.stdout)
         self.assertNotIn(FAKE_KEY, proc.stderr)
         return proc
+
+    def collect_record(self, summary, **extra_env):
+        self.set_summary(summary)
+        proc = self.run_collect(env_key=FAKE_KEY, **extra_env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
 
     def called(self):
         return (self.dir / "calls.log").exists()
@@ -108,11 +136,13 @@ class OpenAICreditsCollectTests(unittest.TestCase):
             "collected_at": NOW, "service": "openai", "model": "Platform credit grants",
             "period_start": None, "period_end": None,
             "input_tokens": None, "output_tokens": None, "total_tokens": None, "cost_usd": None,
-            "used_percent": 24.68, "limit_type": "credit", "reset_at": None,
+            "used_percent": 24.68, "limit_type": "credit", "reset_at": "2027-01-31T08:44:47+09:00",
             "source": "openai-billing-credit-grants.sh",
             "used_usd": 61.7, "granted_usd": 250.0, "next_expires": "2027-01-31",
         })
         self.assertIn('"used_percent":24.68', lines[0])  # 반올림하지 않은 숫자 그대로
+        # log_raw.py 의 kst() 를 거쳐도 그대로예요.
+        self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
         self.assertEqual((self.dir / "calls.args").read_text(), "--summary\n")
         self.assertEqual((self.dir / "calls.stdin").read_text().strip(), "notty")
 
@@ -121,10 +151,87 @@ class OpenAICreditsCollectTests(unittest.TestCase):
         for g in summary["grants"]:
             if g["state"] == "Available":
                 g["expires"] = None
+                g["expires_at"] = None
         self.set_summary(summary)
         proc = self.run_collect(env_key=FAKE_KEY)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIsNone(json.loads(proc.stdout)["next_expires"])
+        rec = json.loads(proc.stdout)
+        self.assertIsNone(rec["next_expires"])
+        self.assertIsNone(rec["reset_at"])
+
+    # (a) expires_at 의 실제 시각을 그대로 써요. 자정으로 내리지 않아요.
+    def test_reset_at_keeps_full_expiry_time(self):
+        rec = self.collect_record(summary_with(
+            {"state": "Available", "expires": "2026-12-13", "expires_at": "2026-12-13T08:44:47+09:00"}))
+        self.assertEqual(rec["reset_at"], "2026-12-13T08:44:47+09:00")
+        self.assertEqual(rec["next_expires"], "2026-12-13")
+        self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+
+    # (b) expires_at 이 없는 구버전 --summary 는 expires 날짜의 00:00:00+09:00 으로 폴백해요.
+    def test_reset_at_falls_back_to_midnight_without_expires_at(self):
+        summary = json.loads(json.dumps(SUMMARY_OK))
+        for g in summary["grants"]:
+            del g["expires_at"]
+        rec = self.collect_record(summary)
+        self.assertEqual(rec["reset_at"], "2027-01-31T00:00:00+09:00")
+        self.assertEqual(rec["next_expires"], "2027-01-31")
+        self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+
+    # (c) Pending/Inactive/Expired 의 더 이른 만료는 무시하고 Available 만 봐요.
+    def test_reset_at_ignores_earlier_expiry_of_other_states(self):
+        rec = self.collect_record(summary_with(
+            {"state": "Pending", "expires": "2026-12-04", "expires_at": "2026-12-04T01:00:00+09:00"},
+            {"state": "Available", "expires": "2027-03-01", "expires_at": "2027-03-01T15:30:00+09:00"},
+            {"state": "Inactive", "expires": "2026-12-05", "expires_at": "2026-12-05T02:00:00+09:00"},
+            {"state": "Available", "expires": "2027-02-01", "expires_at": "2027-02-01T12:34:56+09:00"},
+            {"state": "Expired", "expires": "2026-11-30", "expires_at": "2026-11-30T03:00:00+09:00"},
+        ))
+        self.assertEqual(rec["reset_at"], "2027-02-01T12:34:56+09:00")
+        self.assertEqual(rec["next_expires"], "2027-02-01")
+
+    # (d) 유닉스 초(소수 포함)도 +09:00 ISO 로 바꾸고, ISO 문자열과 섞여 있어도 가장 이른 시각을 골라요.
+    #     1797119087 은 2026-12-12T23:44:47Z 라서 UTC 로 포맷하면 하루 이른 23:44:47 이 나와요.
+    #     box 는 Asia/Seoul 이라 시스템 시간대를 바꿔 가며 확인해요.
+    def test_unix_expires_at_becomes_kst_iso(self):
+        for expires_at in (1797119087, 1797119087.75):
+            for time_zone in ("UTC0", "EST5", "KST-9"):
+                with self.subTest(expires_at=expires_at, time_zone=time_zone):
+                    rec = self.collect_record(summary_with(
+                        {"state": "Available", "expires": "2027-01-31",
+                         "expires_at": "2027-01-31T08:44:47+09:00"},
+                        {"state": "Available", "expires": "2026-12-13", "expires_at": expires_at},
+                    ), TZ=time_zone)
+                    self.assertEqual(rec["reset_at"], "2026-12-13T08:44:47+09:00")
+                    self.assertEqual(rec["next_expires"], "2026-12-13")
+                    self.assertEqual(log_raw_kst(rec["reset_at"]), rec["reset_at"])
+
+    def test_invalid_available_expiry_is_failure(self):
+        # log_raw.py 가 읽지 못하는 reset_at 을 raw 에 남기지 않도록, Available 건의 만료 형식이 이상하면 실패예요.
+        cases = {
+            "UTC Z": {"expires": "2027-01-31", "expires_at": "2027-01-30T23:44:47Z"},
+            "fractional seconds": {"expires": "2027-01-31", "expires_at": "2027-01-31T08:44:47.5+09:00"},
+            "date only": {"expires": "2027-01-31", "expires_at": "2027-01-31"},
+            "empty string": {"expires": "2027-01-31", "expires_at": ""},
+            "boolean": {"expires": "2027-01-31", "expires_at": True},
+            "five-digit year": {"expires": "2027-01-31", "expires_at": 1e12},
+            "malformed legacy expires": {"expires": "2027/01/31"},
+        }
+        for label, fields in cases.items():
+            with self.subTest(label):
+                self.set_summary(summary_with({"state": "Available", **fields}))
+                proc = self.run_collect(env_key=FAKE_KEY)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn("invalid expiry on an Available grant", proc.stderr)
+                self.assertNotIn("skipping", proc.stderr)
+                self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+        with self.subTest("other states are not checked"):
+            rec = self.collect_record(summary_with(
+                {"state": "Pending", "expires": "soon", "expires_at": "soon"},
+                {"state": "Expired", "expires_at": True},
+                {"state": "Available", "expires": "2027-01-31", "expires_at": "2027-01-31T08:44:47+09:00"},
+            ))
+            self.assertEqual(rec["reset_at"], "2027-01-31T08:44:47+09:00")
 
     # (2)
     def test_missing_key_skips(self):

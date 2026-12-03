@@ -68,16 +68,37 @@ printf '%s\n' "$summary" | jq -e '.total != null' >/dev/null 2>&1 ||
 printf '%s\n' "$summary" | jq -e '.total | type == "object" and (.used_percent | type == "number")' >/dev/null 2>&1 ||
   fail "openai-billing-credit-grants.sh --summary total.used_percent is missing or not a number."
 
-# reset_at 은 꼭 null 이에요. 크레딧 만료일은 사용량이 0으로 돌아가는 초기화가 아니라 잔액이 사라지는 날이라,
-# 이걸 reset_at 에 넣으면 대시보드에 거짓 리셋이 보여요. 만료일은 next_expires 에만 남겨요.
+# Available 건의 만료 시각을 다른 서비스처럼 +09:00 ISO-8601(초 단위) 한 가지 형식으로 맞춰요.
+#   expires_at 이 문자열이면 그대로 써요(agent-scripts 가 이 형식으로 내요).
+#   expires_at 이 유닉스 초(숫자)면 KST 로 바꿔요. KST 는 서머타임이 없어서 9시간을 더해 UTC 로 포맷하고 +09:00 을 붙여요.
+#   expires_at 이 없으면(구버전 --summary) expires 날짜의 00:00:00+09:00 을 써요. 둘 다 없으면 후보에서 빠져요.
+expiry_defs='
+  def kst: . + 9 * 3600 | floor | strftime("%Y-%m-%dT%H:%M:%S+09:00");
+  def expiry:
+    if .expires_at != null then (.expires_at | if type == "number" then kst else . end)
+    elif .expires != null then .expires + "T00:00:00+09:00"
+    else empty end;
+  def available_expiries: [.grants[]? | select(.state == "Available") | expiry];
+'
+
+# (d) 맞춘 만료 시각이 이 형식이 아니면 건너뛰지 않고 실패로 둬요.
+#     log_raw.py 의 kst()(datetime.fromisoformat)가 읽지 못하는 reset_at 을 raw 에 남기지 않으려고요.
+printf '%s\n' "$summary" | jq -e "$expiry_defs"'
+  available_expiries
+  | all(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\+09:00$"))
+' >/dev/null 2>&1 ||
+  fail "openai-billing-credit-grants.sh --summary has an invalid expiry on an Available grant (expected expires_at YYYY-MM-DDTHH:MM:SS+09:00 or expires YYYY-MM-DD)."
+
+# reset_at 은 Available 건 중 가장 이른 만료 시각이에요. 크레딧 만료는 사용량이 0으로 돌아가는 초기화가 아니라
+# 남은 크레딧이 사라지는 시각이에요. 모두 같은 형식이라 문자열 비교로 가장 이른 시각을 골라요. 없으면 null 이에요.
 # used_percent 는 --summary 가 준 값(소수 둘째 자리)을 반올림하지 않고 그대로 숫자로 둬요.
 # next_expires 는 Available 건 중 만료일이 있는 것의 가장 이른 날짜예요(YYYY-MM-DD 라 문자열 비교로 충분해요).
-printf '%s\n' "$summary" | jq -c --arg now "$now" '
+printf '%s\n' "$summary" | jq -c --arg now "$now" "$expiry_defs"'
   .total as $t
   | {collected_at: $now, service: "openai", model: "Platform credit grants",
      period_start: null, period_end: null,
      input_tokens: null, output_tokens: null, total_tokens: null, cost_usd: null,
-     used_percent: $t.used_percent, limit_type: "credit", reset_at: null,
+     used_percent: $t.used_percent, limit_type: "credit", reset_at: (available_expiries | min),
      source: "openai-billing-credit-grants.sh",
      used_usd: $t.used_usd, granted_usd: $t.granted_usd,
      next_expires: ([.grants[]? | select(.state == "Available" and .expires != null) | .expires] | min)}
