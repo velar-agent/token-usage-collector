@@ -17,7 +17,19 @@ codex, claude, antigravity, muse, grok-bot 의 구독 한도 사용량과 openai
     - 운영 규칙: 세션 키(`CLAUDE_PLATFORM_SESSION_KEY`)는 웹 콘솔 세션 쿠키라서 만료돼요(확인 당시 7일). 만료되거나 HTTP 403이 나면(`FAIL claude-credits` 로그) 담당 봇이 브라우저에서 직접 꺼내지 않고, 대표님께 새 키를 요청해 받아요. 받은 키는 box와 VM의 `/workspace/agent-scripts/.env`(권한 600)에 저장해요. 조직 ID 는 키를 바꿔도 그대로예요. 키 값은 문서, 로그, 채팅에 남기지 않아요.
 - `bin/log_raw.py` — raw 파일을 대시보드 기록으로 바꿔 POST 해요(`docs/FORMAT.md`, `docs/INGEST.md` 참고).
   Google VM 안에서 매 배치를 개발(dev, `https://usage-dashboard-dev.velar-agent.duckdns.org`)과 운영(prod, `https://usage-dashboard.velar-agent.duckdns.org`) 두 대시보드에 보내요. 데이터 전송은 https 전용이라 plain http는 거부해요. 기본 키 파일은 각각 `/workspace/token-usage/google-ingest-key.txt`와 `/workspace/token-usage/google-ingest-key-prod.txt`예요(`INGEST_URL`/`INGEST_KEY_FILE`, `INGEST_PROD_URL`/`INGEST_PROD_KEY_FILE` 환경 변수로 바꿀 수 있어요). 한쪽만 실패해도 다른 쪽은 끝까지 시도하고, 어느 쪽이든 실패하면 그 파일은 다음 실행에서 다시 보내요(서버 쪽 중복 제거로 안전해요). Cloudflare 대시보드는 운영을 종료했어요.
+  기록을 보내기 전에 그 raw 파일 자체도 `bin/raw_upload.py` 로 두 대시보드에 올려요(아래). raw 업로드가 실패하면 기록도 보내지 않고, 그 파일은 다음 실행에서 다시 해요.
   `/workspace/token-usage/log_raw.py` 는 이 파일을 가리키는 심볼릭 링크예요.
+- `bin/raw_upload.py` — raw 파일을 dev·prod 대시보드의 `POST /api/raw/upload` 에 올려요. 대시보드 최근 기록 표의 "원본" 링크(`/api/raw/file?name=<raw_file>`)가 이렇게 올린 파일을 열어요.
+  `log_raw.py` 가 매 실행 새 raw 파일마다(전송이 켜져 있고 기록이 있는 파일) 기록 POST 보다 먼저 불러요. 이름은 파일명, `content` 는 파일 내용(UTF-8), `created_at` 은 파일 수정 시각(KST)이에요. 주소는 `INGEST_URL`·`INGEST_PROD_URL` 의 `/api/ingest` 를 `/api/raw/upload` 로 바꾼 것이고, 키도 기록 전송과 같은 키 파일을 써요(https 전용, 리다이렉트 거부, 키 값은 로그에 남기지 않아요). 같은 이름이면 서버가 덮어써서 다시 올려도 안전해요.
+  - 실패 처리: dev 와 prod 를 따로 시도해서 한쪽이 실패해도 다른 쪽은 올려요. 네트워크 오류·5xx 와 408(요청 시간 초과)·429(요청이 너무 많음)는 3번까지(사이에 3초) 시도하고, 그래도 안 되면 실패예요. 401·403(키 문제)과 리다이렉트(3xx)는 다시 시도하지 않고 바로 실패예요. 실패하면 그 파일은 기록도 보내지 않고 `.logged` 에도 남기지 않아서 다음 실행에서 처음부터 다시 해요. 그래서 서버 장애·요청 제한(429)이나 키 문제가 이어지는 동안에는 그 파일과 뒤 파일들의 기록 전송도 함께 멈춰요(cron 로그에 `rc=1` 로 보여요).
+    그 밖의 4xx(400·413 등: 이름 규칙 위반, 내용이 너무 큼)는 다시 보내도 결과가 같은 영구 오류라, `WARN raw upload …` 경고만 남기고 넘어가요. 기록은 그대로 보내고 `.logged` 에도 남겨요(그 파일의 원본 링크만 안 열려요). 내용이 UTF-16 기준 200×1024(204,800)자를 넘거나 UTF-8 이 아니면 올리기 전에 같은 경고를 남기고 건너뛰어요. 경고는 `grep "WARN raw upload"` 로 찾을 수 있어요.
+  - 용량: raw 파일은 0.4~1.4KB 쯤이고 하루 약 1,700개라 서버 SQLite 에 하루 약 1MB(한 달 약 30MB)씩 쌓여요. 서버는 `raw_files` 를 지우지 않아요(목록 API 만 최신 8개를 보여 주고, 이름으로 요청하면 개수 제한 없이 열려요).
+  - 백필: 이 기능 전에 처리된 raw 파일은 VM 에서 `--backfill` 로 한 번 올려요. `/workspace/token-usage/raw/*.jsonl` 을 이름순으로 올리고, `--since YYYY-MM-DD` 를 주면 이름 앞 날짜가 그날 이후(그날 포함)인 파일만 올려요(없으면 전부). e2-micro 부담을 줄이려고 파일 사이에 `--sleep` 초(기본 0.05)를 쉬어요. 파일마다 줄을 찍지 않고 500개마다 진행 상황 한 줄, 끝에 `uploaded/skipped/failed` 요약 한 줄을 찍어요. 실패한 파일은 세고 넘어가며, 하나라도 있으면 종료코드가 1이에요. 같은 이름은 덮어써서 다시 돌려도 안전하고, cron 이 도는 중에 같이 돌려도 돼요.
+
+    ```bash
+    ssh gce-collector 'cd /workspace/token-usage-collector && nohup python3 bin/raw_upload.py --backfill < /dev/null > /workspace/token-usage-cron/logs/raw-backfill.log 2>&1 &'
+    ssh gce-collector 'tail -n 3 /workspace/token-usage-cron/logs/raw-backfill.log'
+    ```
 - `docs/FORMAT.md` — 기록 형식. `docs/INGEST.md` — 대시보드 전송 API.
 
 ## 스케줄 (`cron/`)
